@@ -48,7 +48,8 @@ func Build(n spec.Network, lock release.Lock, operation, scope string) (Plan, er
 	selected := map[string]bool{}
 	switch scope {
 	case "all":
-		for _, c := range spec.Components {
+		// Every image the network defines, the optional ACME client included.
+		for _, c := range n.ImageComponents() {
 			selected[c] = true
 		}
 	case "platform":
