@@ -140,20 +140,13 @@ yet on them, so a lost response never recreates a service twice. Missing
 unselected services, changed unselected services, or absent/mismatched markers are
 treated as drift—not as permission to recreate arbitrary containers.
 
-## Actions
+## Where it runs
 
-The protected `Operate managed devnet` workflow supports `upgrade-plan` and
-`upgrade`, using the same CLI, OIDC and shared claim. Planning reads private
-`deployment.json`, `candidate.yaml` and `candidate.lock.json`. Review its private
-result and explicitly publish it as `networks/<network>/upgrade.json` in the
-operations bucket before running `upgrade` with that plan ID. No automatic
-promotion of a plan is implied by a green planning job.
-
-`upgrade_scope` only affects planning; execution is bound to the content-addressed
-reviewed plan. `observation_window` defaults to 90 seconds. Detailed logs/results
-remain private. The workflow remains inert until its environment, OIDC role,
-runner/access and private artifact store are configured; no live Actions execution
-has been proved by the disposable terminal run.
+`upgrade-plan` and `upgrade` are run with the `dashnet` executable, under the
+same shared claim as every other command; this repository has no workflow for
+them (see [where operations run](lifecycle.md#where-operations-run)). Review a
+plan before running `upgrade` with its ID; nothing promotes a plan automatically.
+Execution is bound to the content-addressed reviewed plan.
 
 ## Evidence boundary
 

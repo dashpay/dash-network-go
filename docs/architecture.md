@@ -2,16 +2,15 @@
 
 ## One operational engine
 
-The standalone Go executable is the shared engine for operators, Actions, and
-agents. Network definitions are domain-specific input, not a general-purpose
+The standalone Go executable is the shared engine for operators, the status
+console, and agents. Network definitions are domain-specific input, not a general-purpose
 infrastructure language. The old deployment repository is reference material,
 not a backend. Initially support AWS, devnets, and explicitly managed testnet
 resources.
 
 ```mermaid
 flowchart LR
-    Web[Authenticated status operator view] --> Actions[GitHub Actions]
-    Actions --> CLI[Dash network CLI]
+    Web[Authenticated status operator view] --> CLI[Dash network CLI]
     Operator[Human terminal / agent] --> CLI
     CLI --> AWS[AWS APIs and node operations]
     CLI --> Records[Durable operation records]
@@ -79,8 +78,8 @@ not operator JSON with hidden UI fields. Unknown/degraded states remain honest.
 Authenticated operators get permitted private networks, inventories, diagnostic
 detail, version drift, costs, expiry, operation history, and bounded controls.
 Login proves identity, not administrative authority. Network/action authorization
-must be enforced server-side. GitHub dispatch uses a narrowly scoped server-side
-App, never a browser-held cloud credential or unrestricted token.
+must be enforced server-side. The console runs the engine on its own server; a
+browser never holds a cloud credential or an unrestricted token.
 
 The current status repository can retain its React interface and useful monitoring
 views while replacing single-network inventory/name-keyed state. Existing

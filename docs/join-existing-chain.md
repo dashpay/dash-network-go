@@ -86,15 +86,11 @@ to an existing legacy managed manifest: fleet enrollment/expansion and dashboard
 control of these new allocations are separate explicit steps. Keep all unresolved
 legacy targets in their original reports.
 
-## GitHub Actions
+## Where it runs
 
-`operate.yml` supports `provision`, `bootstrap`, `join-plan` and `join` for the
-reviewed allocation bundle. Testnet-named allocations use a separate protected
-`testnet-fullnode-operations` environment; they do not inherit the existing testnet
-validator-management role. Bundle inputs are fixed paths under
-`networks/ALLOCATION/` in the private bucket: `ec2-plan.json`,
-`bootstrap-plan.json`, `chain.json`, `join.json`, and verified `known_hosts`.
-Planning outputs are not silently promoted. Retain the exact compatible CLI
-revision; recipe drift rejects execution. The workflow's 75-minute sync deadline
-may be insufficient for a large chain: resume the same join from another run or
-the retained local binary. The shared journal, not the runner, owns progress.
+`provision`, `bootstrap`, `join-plan` and `join` are run with the `dashnet`
+executable by an operator or agent; this repository has no workflow for them
+(see [where operations run](lifecycle.md#where-operations-run)). Retain the exact
+compatible CLI revision; recipe drift rejects execution. A large chain can take
+longer to sync than one invocation's `--timeout`: resume the same join with the
+retained binary. The shared journal, not the runner, owns progress.

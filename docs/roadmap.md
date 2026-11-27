@@ -9,7 +9,7 @@
   pagination, and unknown application health.
 - Public status projection that rejects private networks and excludes private
   inventory fields; operator output remains distinct.
-- CI tests, four standalone binaries, and a read-only Actions planning workflow.
+- CI tests and four standalone binaries.
 
 This milestone cannot deploy or upgrade a network. Tests prove the behavior above,
 not consensus readiness or a successful infrastructure lifecycle.
@@ -36,8 +36,8 @@ Implemented lifecycle increment:
   pre-broadcast registrations, persistent collateral locks and native Platform.
 - Quorum/ChainLock gates, independent two-sample health with DAPI and common-height
   block comparison; interrupted resume and explicit stop preserving data.
-- Protected Actions entry point, private evidence output, human recovery runbook,
-  fake-cloud failure tests and real-container contracts. See the
+- Private evidence output, human recovery runbook, fake-cloud failure tests and
+  real-container contracts. See the
   [live creation/interruption/stop-resume/cleanup results](validation-2026-09-24.md).
 
 Remaining:
@@ -71,9 +71,10 @@ Remaining:
   with public chain/checkpoint capture, immutable host plans and shared recovery
   state. Real Core container CI proves join/replay, not a live full-chain AWS sync.
   Additional existing-network EvoNode registration remains unimplemented.
-- Configure and live-prove the implemented Actions entry point; add explicit
-  live workflow proof for the implemented upgrade entry point through the same
-  CLI and shared state/locks.
+- The GitHub Actions entry points written for these commands were never
+  configured for a real network and were removed on 2026-11-27; the commands
+  run from a terminal or from the status console
+  ([where operations run](lifecycle.md#where-operations-run)).
 - Configure devnet and managed-testnet roles/policies separately; no implicit
   reset or destruction inside an upgrade operation.
 
@@ -85,15 +86,19 @@ journal and independent CLI collection. Browser fixtures pass; a private preview
 uses real Moutai/testnet observations. Production GitHub login, operator grants,
 real console-to-privileged-workflow dispatch and public cutover remain pending.
 
+That describes the console as first proposed. It has since come to run this
+engine itself instead of dispatching workflows in this repository, and those
+workflows were removed on 2026-11-27.
+
 - Multi-network public read-only and authenticated operational views fed by independent health collection and durable
   operation events; extend beyond validators to the managed service topology.
 - Include existing testnet and Moutai with deploy/upgrade/recovery controls for
-  authorized operators, backed by managed CLI/Actions. Initial discovery is
+  authorized operators, backed by the managed CLI. Initial discovery is
   read-only; explicit enrollment preserves existing state and enables management.
   Merely showing a network does not trigger adoption or deployment.
 - Public showcase pages and authenticated, authorized operator views.
-- GitHub run links first; custom deployment/upgrade/resume forms after operation
-  contracts are proven. The UI dispatches the same workflows, not a second engine.
+- Custom deployment/upgrade/resume forms after operation contracts are proven.
+  The UI runs this same engine, not a second one.
 
 ## 5. Release tracking
 
