@@ -316,6 +316,38 @@ type Remote struct {
 var actions = map[string]bool{"inspect": true, "render": true, "core-start": true, "core-status": true, "identity": true, "wallet": true, "core-finalize": true, "fund": true, "register": true, "activate": true, "fast-forward": true, "mine-start": true, "mine-pause": true, "platform-start": true, "platform-status": true, "stop": true}
 var diagnostic = regexp.MustCompile(`^[a-z0-9:_-]{1,120}$`)
 
+// Refusal is a host worker's own sanitized account of why it stopped. Every
+// worker prints "<stage>:<reason>" (main in worker.py): the stage says how far
+// it had come, the reason is the code a caller may act on. Callers match the
+// reason, never the text: the stage differs with the action and the worker.
+type Refusal struct {
+	Stage, Reason string
+	code          string
+	cause         error
+}
+
+func (e *Refusal) Error() string { return fmt.Sprintf("node %s: %v", e.code, e.cause) }
+func (e *Refusal) Unwrap() error { return e.cause }
+
+// Only Call makes one, from what a worker printed: tests in other packages
+// take theirs from testdata/refusals.json through Call, not from memory.
+func refused(code string, cause error) error {
+	e := &Refusal{Reason: code, code: code, cause: cause}
+	if stage, reason, found := strings.Cut(code, ":"); found {
+		e.Stage, e.Reason = stage, reason
+	}
+	return e
+}
+
+// RefusalReason is the reason of the worker refusal in err, or "".
+func RefusalReason(err error) string {
+	var e *Refusal
+	if errors.As(err, &e) {
+		return e.Reason
+	}
+	return ""
+}
+
 func (r Remote) Call(ctx context.Context, q Request) (Observation, error) {
 	if r.SSH == nil {
 		return Observation{}, errors.New("authenticated SSH required")
@@ -379,7 +411,7 @@ func (r Remote) Call(ctx context.Context, q Request) (Observation, error) {
 	}
 	if runErr != nil {
 		if decodeErr == nil && diagnostic.MatchString(o.Error) {
-			return Observation{}, fmt.Errorf("node %s: %w", o.Error, runErr)
+			return Observation{}, refused(o.Error, runErr)
 		}
 		return Observation{}, runErr
 	}

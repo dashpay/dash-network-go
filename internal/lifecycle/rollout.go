@@ -44,9 +44,14 @@ func (u UpgradePlan) validateRollout() error {
 // A host refuses to report a service whose running image is not the one the
 // journal intends for it. For a journaled batch member that is the signature
 // of a node the rollout has not reached: still serving on its previous images.
+// The worker reports it with the stage it had reached ("core-status:..."), so
+// only its reason is compared.
 func untouched(s samples) bool {
-	for _, problem := range s.problems {
-		if !strings.Contains(problem, "node running-image-drift") {
+	if len(s.reasons) != len(s.problems) {
+		return false
+	}
+	for _, reason := range s.reasons {
+		if reason != "running-image-drift" {
 			return false
 		}
 	}
@@ -139,9 +144,10 @@ var hostBusyRetry = 3 * time.Second
 
 const hostBusyAttempts = 6
 
+// The mining worker does not name its busy lock: it reports the exception.
 func hostBusy(err error) bool {
-	s := node.SafeError(err)
-	return strings.Contains(s, "node host-busy") || strings.Contains(s, "node blockingioerror")
+	reason := node.RefusalReason(err)
+	return reason == "host-busy" || reason == "blockingioerror"
 }
 func (e *execution) miningCall(ctx context.Context, q node.Request) (o node.Observation, err error) {
 	for attempt := 1; ; attempt++ {
@@ -266,7 +272,7 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 		if !held {
 			if err = e.resumeRolloutMining(u); err != nil {
 				// A pause that was journaled but never reached the host left no lease there.
-				if phase != "pausing" || !strings.Contains(node.SafeError(err), "node mining-owner-or-drift") {
+				if phase != "pausing" || node.RefusalReason(err) != "mining-owner-or-drift" {
 					return
 				}
 				err = nil
