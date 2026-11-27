@@ -76,7 +76,12 @@ type NodeGroup struct {
 	InstanceType string `json:"instanceType" yaml:"instanceType"`
 }
 
-var slug = regexp.MustCompile(`^[a-z][a-z0-9-]{0,62}$`)
+// A slug ends in a letter or digit: "devnet-" and "testnet-" are prefixes, not names.
+var slug = regexp.MustCompile(`^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$`)
+
+// A devnet's Core chain is named by what follows "devnet-" (lifecycle.ChainName),
+// so that part must itself start with a letter or digit.
+var devnetName = regexp.MustCompile(`^devnet-[a-z0-9]`)
 var account = regexp.MustCompile(`^[0-9]{12}$`)
 var region = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+$`)
 var instanceType = regexp.MustCompile(`^[a-z][a-z0-9-]*\.[a-z0-9]+$`)
@@ -160,8 +165,8 @@ func (n Network) Validate() error {
 	if n.Chain.Type != "devnet" && n.Chain.Type != "testnet" {
 		return errors.New("chain.type must be devnet or testnet; mainnet is outside this tool's initial scope")
 	}
-	if n.Chain.Type == "devnet" && !strings.HasPrefix(n.Metadata.Name, "devnet-") {
-		return errors.New("devnet names must start with devnet-")
+	if n.Chain.Type == "devnet" && !devnetName.MatchString(n.Metadata.Name) {
+		return errors.New("devnet names must start with devnet- followed by a letter or digit")
 	}
 	if n.Chain.Type == "testnet" && strings.HasPrefix(n.Metadata.Name, "devnet-") {
 		return errors.New("testnet name cannot have a devnet- prefix")

@@ -54,6 +54,44 @@ func TestNetworkBoundaries(t *testing.T) {
 	}
 }
 
+// A devnet's Core chain name is what follows "devnet-": it can be neither
+// empty nor start with a hyphen, and no name ends in one.
+func TestNetworkNames(t *testing.T) {
+	for _, c := range []struct {
+		chain, name string
+		valid       bool
+	}{
+		{"devnet", "devnet-example", true},
+		{"devnet", "devnet-console-2", true},
+		{"devnet", "devnet-a", true},
+		{"devnet", "devnet-2", true},
+		{"devnet", "devnet-" + strings.Repeat("a", 56), true},
+		{"devnet", "devnet-" + strings.Repeat("a", 57), false},
+		{"devnet", "devnet-", false},
+		{"devnet", "devnet--x", false},
+		{"devnet", "devnet-x-", false},
+		{"devnet", "devnet", false},
+		{"devnet", "example", false},
+		{"devnet", "Devnet-x", false},
+		{"devnet", "devnet-x_y", false},
+		{"testnet", "testnet", true},
+		{"testnet", "testnet-fullnodes", true},
+		{"testnet", "t", true},
+		{"testnet", "testnet-", false},
+		{"testnet", "devnet-x", false},
+		{"testnet", "-testnet", false},
+		{"testnet", "", false},
+	} {
+		t.Run(c.chain+"/"+c.name, func(t *testing.T) {
+			n := testutil.Network(t)
+			n.Chain.Type, n.Metadata.Name = c.chain, c.name
+			if err := n.Validate(); (err == nil) != c.valid {
+				t.Fatalf("valid=%v, got %v", c.valid, err)
+			}
+		})
+	}
+}
+
 func TestOptionalACMEClientImage(t *testing.T) {
 	n := testutil.Network(t)
 	n.Images["acme"] = "docker.io/goacme/lego:v5.5.2"
