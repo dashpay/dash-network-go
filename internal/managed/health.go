@@ -137,15 +137,7 @@ func doctorWithPlan(ctx context.Context, s Snapshot, remote Backend, window time
 	started := time.Now()
 	first := Observe(ctx, s.Fleet, remote, 0)
 	sweep := time.Since(started)
-	reference := int64(0)
-	for _, t := range s.Fleet.Targets {
-		if t.Role == "validator" {
-			n := first.Nodes[t.Name].Chain.PlatformHeight
-			if n > 0 && (reference == 0 || n < reference) {
-				reference = n
-			}
-		}
-	}
+	reference := referenceHeight(first)
 	if err := wait(ctx, window); err != nil {
 		return h, err
 	}
@@ -179,7 +171,8 @@ func assessHealth(s, first, second Snapshot, plan *Plan, label string, progress 
 func assessHealthProgress(s, first, second Snapshot, plan *Plan, label string, progress, coreProgress bool) Health {
 	h := Health{Window: label, Problems: []string{}, Nodes: map[string]NodeHealth{}}
 	h.Snapshot = second
-	block := ""
+	// Each distinct block, and the first validator seen to hold it.
+	var blocks, holders []string
 	for _, t := range s.Fleet.Targets {
 		a, b := first.Nodes[t.Name], second.Nodes[t.Name]
 		start := len(h.Problems)
@@ -220,10 +213,8 @@ func assessHealthProgress(s, first, second Snapshot, plan *Plan, label string, p
 			// the block the others hold.
 			if !digestRE.MatchString(b.Chain.PlatformHash) {
 				h.Problems = append(h.Problems, t.Name+": Platform block unavailable")
-			} else if block == "" {
-				block = b.Chain.PlatformHash
-			} else if block != b.Chain.PlatformHash {
-				h.Problems = append(h.Problems, t.Name+": consensus block disagreement")
+			} else if !slices.Contains(blocks, b.Chain.PlatformHash) {
+				blocks, holders = append(blocks, b.Chain.PlatformHash), append(holders, t.Name)
 			}
 		}
 		problems := slices.Clone(h.Problems[start:])
@@ -233,19 +224,17 @@ func assessHealthProgress(s, first, second Snapshot, plan *Plan, label string, p
 		}
 		h.Nodes[t.Name] = NodeHealth{Healthy: len(problems) == 0, Status: status, Problems: problems}
 	}
-	conflict := false
-	for _, p := range h.Problems {
-		if strings.Contains(p, "consensus block disagreement") {
-			conflict = true
-		}
-	}
-	if conflict {
+	// A fork is a fact about the fleet, not about the validator that happened
+	// to be listed after the first block: it is reported once, under no node's
+	// name, so no rule about one node's own health can set it aside.
+	if len(blocks) > 1 {
+		h.Problems = append(h.Problems, disagreementProblem+": "+strings.Join(holders, " and ")+" hold different blocks at one height")
 		for _, t := range s.Fleet.Targets {
 			if t.Role == "validator" && h.Nodes[t.Name].Status != "unknown" {
 				n := h.Nodes[t.Name]
 				n.Healthy = false
 				n.Status = "degraded"
-				n.Problems = append(n.Problems, "consensus block disagreement")
+				n.Problems = append(n.Problems, disagreementProblem)
 				h.Nodes[t.Name] = n
 			}
 		}
@@ -253,6 +242,18 @@ func assessHealthProgress(s, first, second Snapshot, plan *Plan, label string, p
 	h.Healthy = len(h.Problems) == 0
 	h.ObservedAt = time.Now().UTC()
 	return h
+}
+
+const disagreementProblem = "consensus block disagreement"
+
+// disagreement returns the fork a health assessment witnessed, or "".
+func disagreement(h Health) string {
+	for _, p := range h.Problems {
+		if strings.HasPrefix(p, disagreementProblem) {
+			return p
+		}
+	}
+	return ""
 }
 
 // idleExtensions bounds how many extra observation windows a node that has not
@@ -279,10 +280,11 @@ func laggingCore(f Fleet, first, second Snapshot, focus []string) []Target {
 // Count only observed healthy owned validators, not guessed availability of
 // unrelated public-testnet operators. Every observed quorum must retain >2/3.
 //
-// A validator that is itself unhealthy and reports no quorum (its Platform is
-// down, or the host could not be reached) is not a witness. It already counts
-// as lost voting power in every quorum the others report; its silence must not
-// also stop every withdrawal in the fleet for as long as it stays down.
+// A validator that is itself unhealthy (its Platform is down or behind, or the
+// host could not be reached) is not a witness, whether it reports no quorum
+// or one it remembers from before it fell behind. It already counts as lost
+// voting power in every quorum the others report; neither its silence nor its
+// stale view may also stop every withdrawal for as long as it stays down.
 func CanWithdraw(s Snapshot, target Target) error {
 	if target.Role != "validator" {
 		return nil
@@ -298,11 +300,11 @@ func CanWithdraw(s Snapshot, target Target) error {
 		if t.Role != "validator" {
 			continue
 		}
+		if s.Nodes[t.Name].Healthy(t) != nil {
+			continue
+		}
 		powers := s.Nodes[t.Name].Chain.VotingPower
 		if len(powers) == 0 {
-			if s.Nodes[t.Name].Healthy(t) != nil {
-				continue
-			}
 			return errors.New("quorum membership unavailable")
 		}
 		witnesses++

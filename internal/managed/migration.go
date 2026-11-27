@@ -114,8 +114,28 @@ func (p Plan) normalized(o Observation) Observation {
 	return o
 }
 
+// An operation does not set the Platform protocol version; the network does,
+// at an epoch boundary. A host reports the version its Tenderdash started
+// with (node_info is fixed at start), so an activation shows on each validator
+// only when its Tenderdash next restarts: usually when the operation replaces
+// it, while the validators around it still report the version before. An
+// ordinary operation therefore accepts, for each validator by itself, the one
+// version after the one it was planned on; never a lower one, a second step,
+// or a step back between two samples. A doctor run without a plan stays exact.
 func samePlannedIdentity(base, first, current Observation, t Target, p *Plan) bool {
-	if p == nil || p.Migration == nil {
+	if p == nil {
+		return SameIdentity(base, current, t)
+	}
+	if p.Migration == nil {
+		if planned, a, b := base.Chain.PlatformProtocol, first.Chain.PlatformProtocol, current.Chain.PlatformProtocol; t.Role == "validator" && planned > 0 && b > 0 {
+			// A first sample that could not read Platform (0) says nothing.
+			if a > b || (a > 0 && a < planned) {
+				return false
+			}
+			if b == planned+1 {
+				base.Chain.PlatformProtocol = b
+			}
+		}
 		return SameIdentity(base, current, t)
 	}
 	current = p.normalized(current)

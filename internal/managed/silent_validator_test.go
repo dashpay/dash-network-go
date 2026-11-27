@@ -24,13 +24,22 @@ func platformDown(o *Observation) {
 // upgrade of one validator out of 29, with the owned miners paused.
 func oneValidatorRollout(t *testing.T, chosen string) (Plan, Runner, *fleetBackend) {
 	t.Helper()
+	return coreRollout(t, chosen)
+}
+
+// coreRollout is the same reviewed Core upgrade for any number of validators,
+// one at a time: an ordinary image upgrade, with no migration.
+func coreRollout(t *testing.T, chosen ...string) (Plan, Runner, *fleetBackend) {
+	t.Helper()
 	p, r, b := fleetFixture(t)
 	images := Images{}
 	for _, target := range p.Snapshot.Fleet.Targets {
 		images[target.Name] = map[string]string{}
 	}
-	images[chosen]["core"] = "docker.io/dashpay/core@sha256:" + strings.Repeat("c", 64)
-	p, err := BuildSelected(p.Snapshot, "upgrade", "core", "", images, []string{chosen}, time.Now())
+	for _, name := range chosen {
+		images[name]["core"] = "docker.io/dashpay/core@sha256:" + strings.Repeat("c", 64)
+	}
+	p, err := BuildSelected(p.Snapshot, "upgrade", "core", "", images, chosen, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,6 +216,25 @@ func TestWithdrawalNeedsAQuorumReportedByAHealthyValidator(t *testing.T) {
 			*o = Observation{InstanceID: o.InstanceID, At: o.At, Error: "ssh: connection timed out"}
 		}
 	}), target); err != nil {
+		t.Fatal(err)
+	}
+	// A validator that fell behind still reports the quorum it last knew. It
+	// is lost voting power, not a witness that can refuse for everyone.
+	stale := func(name string, o *Observation) {
+		if name == "validator-13" {
+			o.Chain.VotingPower = map[string]int64{h64("a-quorum-long-gone"): 100}
+		}
+	}
+	if err := CanWithdraw(alter(func(name string, o *Observation) {
+		stale(name, o)
+		if name == "validator-13" {
+			o.Chain.CatchingUp = true
+		}
+	}), target); err != nil {
+		t.Fatal(err)
+	}
+	// The same view from a validator that is serving is a quorum we are not in.
+	if err := CanWithdraw(alter(stale), target); err == nil || !strings.Contains(err.Error(), "reported by validator-13") {
 		t.Fatal(err)
 	}
 	// A validator that looks healthy and reports no quorum is not understood.
