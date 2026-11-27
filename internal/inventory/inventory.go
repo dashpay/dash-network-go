@@ -128,6 +128,11 @@ func (s Snapshot) Validate() error {
 	if s.Network.Name == "" || s.Chain.Generation < 1 || (s.Network.Visibility != "private" && s.Network.Visibility != "public") {
 		return errors.New("invalid inventory network identity or visibility")
 	}
+	// Collect copies the type from a validated network, and the public
+	// projection shows it as it is: nothing else may arrive through a file.
+	if s.Chain.Type != "devnet" && s.Chain.Type != "testnet" {
+		return errors.New("invalid inventory chain type")
+	}
 	if s.ApplicationHealth != "unknown" {
 		return errors.New("EC2 inventory cannot assert application health")
 	}
