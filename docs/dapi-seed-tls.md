@@ -110,10 +110,19 @@ force repeated production issuance merely to test a timer.
 
 ## Failure, interruption and rollback
 
-Before retirement, a normal failure restores the original certificate pair and
-helper restart policy. The operation record remains `rolled-back`; do not simply
-edit/delete the record to retry. Inspect the failed service and retained evidence,
-correct the cause, then prepare a reviewed reconciliation/new attempt.
+Before retirement, a normal failure stops the renewal service and any ACME
+client it left running, then restores the original certificate pair and the
+helper's complete restart policy. The operation record remains `rolled-back`; do
+not simply edit/delete the record to retry. Inspect the failed service and
+retained evidence, correct the cause, then prepare a reviewed reconciliation/new
+attempt.
+
+The rollback package is rebuilt from the installed package on every attempt and
+appears as `dashmate-rollback.deb` only after `dpkg-deb` has read it back. A
+failure while staging (before the operation record exists) changes no service.
+
+`--out` must name a file that does not exist. That is checked before any AWS or
+SSH call, so a completed apply cannot end without its result.
 
 After an interrupted certificate write, the renewal worker restores and reloads
 the journalled pair before another issuance. It compares the exact old leaf;
@@ -131,6 +140,8 @@ dashnet seed-tls-rollback --plan plan.json --confirm EXACT_PLAN_ID --profile OPS
 Rollback disables renewal, restores the original mounted certificate pair,
 reinstalls the captured package if removed, and restores the exact original
 helper definition using its local image ID. It refuses changed preserved
-workloads, another operation ID, or an externally replaced helper. Backups and
+workloads, another operation ID, or an externally replaced helper. A rollback
+that stopped part-way can be run again with the same plan: the helper it already
+recreated is recognised (`helper-restored.json`), not refused. Backups and
 data volumes are retained. It deliberately reports `healthy: false`: restoring
 the previous expired certificate reverses the change, not the original outage.

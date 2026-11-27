@@ -159,7 +159,12 @@ func Call(ctx context.Context, ssh SSH, q Request) (Response, error) {
 	raw, err := ssh.Run(ctx, transport.Endpoint{Address: q.Target.Address, Port: 22, HostAlias: q.Target.Alias()}, command, string(body))
 	var r Response
 	if json.Unmarshal(raw, &r) != nil {
-		return r, errors.New("invalid seed response; raw output withheld")
+		// No answer from the worker: the transport's own failure (dial,
+		// host key, timeout) is the cause, not a malformed response.
+		if err != nil {
+			return Response{}, err
+		}
+		return Response{}, errors.New("invalid seed response; raw output withheld")
 	}
 	if r.Error != "" {
 		if regexp.MustCompile(`^[a-z0-9_-]{1,100}$`).MatchString(r.Error) {

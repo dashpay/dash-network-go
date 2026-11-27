@@ -1,10 +1,14 @@
 package seedtls
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dashpay/dash-network-go/internal/transport"
 )
 
 func target() Target {
@@ -40,6 +44,35 @@ func TestExactPlanAndScope(t *testing.T) {
 		if q.Validate() == nil {
 			t.Fatalf("bad hostname accepted: %s", bad)
 		}
+	}
+}
+
+type fakeSSH struct {
+	out []byte
+	err error
+}
+
+func (f fakeSSH) Run(context.Context, transport.Endpoint, string, string) ([]byte, error) {
+	return f.out, f.err
+}
+
+func TestCallReportsWhyTheSeedDidNotAnswer(t *testing.T) {
+	unreachable := errors.New("dial tcp 8.8.8.8:22: i/o timeout")
+	q := Request{Action: "inspect", Target: target()}
+	// No output at all: the transport's failure is the cause.
+	if _, err := Call(context.Background(), fakeSSH{err: unreachable}, q); !errors.Is(err, unreachable) {
+		t.Fatalf("transport failure hidden: %v", err)
+	}
+	if _, err := Call(context.Background(), fakeSSH{out: []byte("Traceback"), err: unreachable}, q); !errors.Is(err, unreachable) {
+		t.Fatalf("transport failure hidden behind unreadable output: %v", err)
+	}
+	// The worker's own refusal is still what is reported.
+	_, err := Call(context.Background(), fakeSSH{out: []byte(`{"error":"gateway-missing"}`), err: errors.New("remote command exited 1")}, q)
+	if err == nil || err.Error() != "seed: gateway-missing" {
+		t.Fatalf("worker refusal lost: %v", err)
+	}
+	if _, err := Call(context.Background(), fakeSSH{out: []byte("not json")}, q); err == nil || !strings.Contains(err.Error(), "invalid seed response") {
+		t.Fatalf("unreadable answer accepted: %v", err)
 	}
 }
 func TestNoUnpinnedACMEOrPrivateTarget(t *testing.T) {
