@@ -31,7 +31,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: ${{ fromJSON(inputs.image && format('["{0}"]', inputs.image) || '["dashpay/dashd:23", "dashpay/dashd:24"]') }}
+        # toJSON quotes the dispatched value: it is one matrix entry whatever it contains.
+        image: ${{ fromJSON(inputs.image && format('[{0}]', toJSON(inputs.image)) || '["dashpay/dashd:23", "dashpay/dashd:24"]') }}
     env:
       IMAGE: ${{ matrix.image }}
     steps:
