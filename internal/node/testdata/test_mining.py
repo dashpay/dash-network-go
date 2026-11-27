@@ -50,6 +50,14 @@ class MiningTests(unittest.TestCase):
             self.assertFalse(h.call('resume')['paused'])
             self.assertFalse(h.call('resume')['paused'])
             self.assertEqual(h.commands[-1],('start','f'*64))
+    def test_a_busy_host_is_named_and_nothing_is_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            h=Host(Path(d));fcntl=scope['fcntl']
+            with (Path(d)/'lock').open('a') as held:
+                fcntl.flock(held,fcntl.LOCK_EX)
+                with self.assertRaisesRegex(worker.Failure,'^host-busy$'):h.call('pause')
+            self.assertTrue(h.miner['State']['Running']);self.assertEqual(h.commands,[])
+            self.assertTrue(h.call('pause')['paused'])
     def test_failed_timer_never_stops_mining(self):
         with tempfile.TemporaryDirectory() as d:
             h=Host(Path(d));h.fail_arm=True

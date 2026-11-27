@@ -19,6 +19,18 @@ func MiningDigest() string {
 	return hex.EncodeToString(s[:])
 }
 
+// MiningRecipeCompatible permits the control recipe of the preceding binary:
+// a rollout that journaled a pause under it can only be resumed, and its
+// miner restored, by a plan that still validates. The lease file, its
+// ownership checks and the host's own watchdog are unchanged. This recipe
+// differs by the node recipe's changes (RecipeCompatible) and by naming a
+// busy host instead of failing on it unnamed. Pinned like the other two.
+func MiningRecipeCompatible(digest string) bool {
+	return digest == MiningDigest() ||
+		(digest == "8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c" &&
+			MiningDigest() == "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b")
+}
+
 type MiningControl struct {
 	OperationID  string `json:"operationId"`
 	ContainerID  string `json:"containerId"`
@@ -36,7 +48,7 @@ func miningAction(action string) bool {
 }
 func (q Request) validateMining() error {
 	m := q.MiningControl
-	if m == nil || !changeID.MatchString(m.OperationID) || !changeID.MatchString(m.ContainerID) || m.RecipeSHA256 != MiningDigest() || q.Target.Name != q.Context.MiningNodeName || (q.Target.Role != "miner" && q.Target.Role != "wallet") {
+	if m == nil || !changeID.MatchString(m.OperationID) || !changeID.MatchString(m.ContainerID) || !MiningRecipeCompatible(m.RecipeSHA256) || q.Target.Name != q.Context.MiningNodeName || (q.Target.Role != "miner" && q.Target.Role != "wallet") {
 		return errors.New("plan-bound owned miner control required")
 	}
 	return nil

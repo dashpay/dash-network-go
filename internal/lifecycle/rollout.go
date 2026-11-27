@@ -35,7 +35,7 @@ func (u UpgradePlan) validateRollout() error {
 	if u.Rollout.PauseMining && !slices.Equal(u.Rollout.Miners, []string{u.Deployment.Miner().Name}) {
 		return errors.New("pause must name the deployment's exact owned miner")
 	}
-	if (u.Rollout.PauseMining || u.Scope == "core") && u.Rollout.MiningRecipe != node.MiningDigest() {
+	if (u.Rollout.PauseMining || u.Scope == "core") && !node.MiningRecipeCompatible(u.Rollout.MiningRecipe) {
 		return errors.New("mining control recipe changed; replan with exact executor")
 	}
 	return nil
@@ -144,10 +144,8 @@ var hostBusyRetry = 3 * time.Second
 
 const hostBusyAttempts = 6
 
-// The mining worker does not name its busy lock: it reports the exception.
 func hostBusy(err error) bool {
-	reason := node.RefusalReason(err)
-	return reason == "host-busy" || reason == "blockingioerror"
+	return node.RefusalReason(err) == "host-busy"
 }
 func (e *execution) miningCall(ctx context.Context, q node.Request) (o node.Observation, err error) {
 	for attempt := 1; ; attempt++ {

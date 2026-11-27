@@ -11,6 +11,7 @@ import (
 
 	"github.com/dashpay/dash-network-go/internal/node"
 	"github.com/dashpay/dash-network-go/internal/provision"
+	"github.com/dashpay/dash-network-go/internal/rollout"
 	"github.com/dashpay/dash-network-go/internal/testutil"
 	"github.com/google/go-containerregistry/pkg/name"
 )
@@ -622,10 +623,12 @@ func TestCoreUpgradeRefusesFleetsWithLargerQuorumTypes(t *testing.T) {
 	}
 }
 
-func TestObserverOnlyUpgradeRecipeCompatibility(t *testing.T) {
+// An upgrade the preceding binary planned or began is carried on by this one:
+// its plan, and the mining control a rollout binds, still validate.
+func TestPrecedingUpgradeRecipeCompatibility(t *testing.T) {
 	f := upgradeSetup(t)
 	u := f.change(t, "platform", "b")
-	u.RecipeSHA256 = "2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5"
+	u.RecipeSHA256 = "5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794"
 	u.ID = ""
 	u.ID = hash(u)
 	if err := u.Validate(); err != nil {
@@ -636,11 +639,34 @@ func TestObserverOnlyUpgradeRecipeCompatibility(t *testing.T) {
 	if altered.Validate() == nil {
 		t.Fatal("altered plan hash accepted")
 	}
-	u.RecipeSHA256 = strings.Repeat("0", 64)
-	u.ID = ""
-	u.ID = hash(u)
-	if u.Validate() == nil {
-		t.Fatal("unknown recipe accepted")
+	// The recipe before the preceding one, and any other, are not admitted.
+	for _, digest := range []string{"2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5", strings.Repeat("0", 64)} {
+		u.RecipeSHA256 = digest
+		u.ID = ""
+		u.ID = hash(u)
+		if u.Validate() == nil {
+			t.Fatal("unknown recipe accepted")
+		}
+	}
+	core := f.change(t, "core", "b")
+	core.RecipeSHA256 = "5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794"
+	if err := core.WithRollout(rollout.Options{Concurrency: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if core.Rollout.MiningRecipe != node.MiningDigest() {
+		t.Fatal("a new rollout binds this binary's mining control")
+	}
+	core.Rollout.MiningRecipe = "8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c"
+	core.ID = ""
+	core.ID = hash(core)
+	if err := core.Validate(); err != nil {
+		t.Fatal("rollout of the preceding binary refused: ", err)
+	}
+	core.Rollout.MiningRecipe = strings.Repeat("0", 64)
+	core.ID = ""
+	core.ID = hash(core)
+	if core.Validate() == nil {
+		t.Fatal("unknown mining control recipe accepted")
 	}
 }
 

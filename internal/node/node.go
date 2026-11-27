@@ -40,15 +40,31 @@ var observer string
 
 func RecipeDigest() string { s := sha256.Sum256([]byte(recipe)); return hex.EncodeToString(s[:]) }
 
-// RecipeCompatible admits the immediately prior deployment recipe for an
-// existing network. That recipe differs only by the existing-chain genesis
-// preservation fix; accepting it keeps the reviewed deployment ID and journal
-// binding stable while the current binary safely re-renders the node. The
-// claim is about this exact recipe: like UpgradeRecipeCompatible, the
+// RecipeCompatible admits the two deployment recipes before this one, for the
+// networks they deployed. A deployment plan is made once: its ID is what the
+// journal and every host hold, so a network stays operable only while its plan
+// stays valid. The worker a host runs is always this binary's.
+//
+// dc1a2db7… is the preceding recipe. This one renders a node exactly as it
+// did (same config, genesis, Compose selection and service fingerprints), so
+// no service of a healthy node is recreated. It differs in how the result
+// reaches the disk and in what it tolerates: the Platform identity is
+// recorded when the home holds it instead of at the render before; files are
+// overwritten and then cut, or replaced whole where nothing mounts them; a
+// Core RPC reply without JSON is an RPC failure; names that become paths are
+// checked. ec93dc9f… is the recipe before that, which a live network still
+// pins: it lacks only the existing-chain genesis preservation that both later
+// recipes have.
+//
+// The claim is about this exact recipe: like UpgradeRecipeCompatible, the
 // admission ends by itself with the next change to it.
 func RecipeCompatible(digest string) bool {
-	return digest == RecipeDigest() || (digest == "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2" &&
-		RecipeDigest() == "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4")
+	if digest == RecipeDigest() {
+		return true
+	}
+	return RecipeDigest() == "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b" &&
+		(digest == "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4" ||
+			digest == "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2")
 }
 
 func ObservationDigest() string {

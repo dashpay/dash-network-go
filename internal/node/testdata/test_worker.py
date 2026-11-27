@@ -741,6 +741,130 @@ class DashmateTests(unittest.TestCase):
             with self.assertRaisesRegex(worker.Failure, "core-config-changed"):
                 w.platform_start()
 
+    def test_a_platform_start_that_stopped_before_its_install_is_retried(self):
+        for stop in ["core-config-changed", "killed-before-install"]:
+            with tempfile.TemporaryDirectory() as tmp:
+                w = host(tmp)
+                platform_request(w)
+                w.ensure_core(True)
+                genesis = w.home / w.config_name / "platform/drive/tenderdash/genesis.json"
+                self.assertNotIn("initial_core_chain_locked_height", json.loads(genesis.read_text()), "Core's install left a genesis of before Platform")
+                labels = w.service_container("core")["Config"]["Labels"]
+                fingerprint = labels[worker.FINGERPRINT]
+                if stop == "core-config-changed":
+                    labels[worker.FINGERPRINT] = "other"
+                    with self.assertRaisesRegex(worker.Failure, "core-config-changed"):
+                        w.platform_start()
+                    labels[worker.FINGERPRINT] = fingerprint
+                else:
+                    with patch.object(w, "install", side_effect=OSError("killed")), self.assertRaises(OSError):
+                        w.platform_start()
+                self.assertIsNone(w.read("platform/identity.json"), "nothing is recorded before the home holds it")
+                self.assertFalse(w.service_container("drive_abci"))
+                w.platform_start()
+                self.assertEqual(json.loads(genesis.read_text())["initial_core_chain_locked_height"], 4500)
+                self.assertTrue(w.service_container("drive_tenderdash")["State"]["Running"])
+                recorded = w.read("platform/identity.json")
+                self.assertEqual(recorded, w.platform_identity(w.home, json.loads((w.home / "config.json").read_text())))
+                ids = {k: v["Id"] for k, v in w.containers.items()}
+                w.ensure_core(True)
+                w.platform_start()
+                self.assertEqual({k: v["Id"] for k, v in w.containers.items()}, ids)
+                self.assertEqual(w.read("platform/identity.json"), recorded)
+                # What was recorded is the boundary: another genesis is refused.
+                other = json.loads(genesis.read_text())
+                other["initial_core_chain_locked_height"] = 4501
+                genesis.write_text(json.dumps(other, sort_keys=True))
+                for start in [w.platform_start, lambda: w.ensure_core(True)]:
+                    with self.assertRaisesRegex(worker.Failure, "immutable-platform-config-changed"):
+                        start()
+
+    def test_rewrites_survive_short_writes_a_full_disk_and_a_swapped_link(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = host(tmp)
+            path = Path(tmp) / "mounted.conf"
+            w.write(path, b"old content, longer than the new\n")
+            inode, real = path.stat().st_ino, worker.os.write
+
+            def full(fd, data):
+                raise OSError(worker.errno.ENOSPC, "No space left on device")
+
+            with patch.object(worker.os, "write", lambda fd, data: real(fd, bytes(data[:3]))):
+                w.write(path, b"new content\n")
+            self.assertEqual(path.read_bytes(), b"new content\n", "a short write is continued and the old tail cut")
+            self.assertEqual(path.stat().st_ino, inode, "in place: a bind mount keeps seeing it")
+            for replace in [False, True]:
+                with patch.object(worker.os, "write", full), self.assertRaises(OSError):
+                    w.write(path, b"never written\n", replace=replace)
+                self.assertEqual(path.read_bytes(), b"new content\n", "a full disk does not empty the file")
+            w.write(path, b"whole\n", 0o600, replace=True)
+            self.assertEqual(path.read_bytes(), b"whole\n")
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            self.assertEqual([p.name for p in Path(tmp).glob(".mounted.conf*")], [], "the interrupted attempt left nothing behind")
+            victim, link = Path(tmp) / "victim", Path(tmp) / "link"
+            victim.write_text("keep")
+            link.symlink_to(victim)
+            with self.assertRaisesRegex(worker.Failure, "symlink-refused"):
+                w.write(link, b"x")
+            # A link put there between the check and the open is not followed either.
+            with patch.object(Path, "is_symlink", lambda self: False), self.assertRaisesRegex(worker.Failure, "symlink-refused"):
+                w.write(link, b"x")
+            self.assertEqual(victim.read_text(), "keep")
+            # In the home: what Core mounts keeps its inode, dashmate's own state is replaced whole.
+            w.ensure_core(False)
+            mounted = [w.home / w.config_name / "core/dash.conf", w.home / ".client/dash.conf"]
+            state = [w.home / "config.json", w.home / worker.RENDERED]
+            before = {p: p.stat().st_ino for p in mounted + state}
+            w.q["sporkAddress"] = SPORK
+            w.ensure_core(True)
+            self.assertTrue(all(p.stat().st_ino == before[p] for p in mounted))
+            self.assertTrue(all(p.stat().st_ino != before[p] for p in state))
+            self.assertEqual(sorted(p.name for p in w.home.glob(".*.new")), [])
+
+    def test_core_rpc_without_json_is_an_rpc_failure_the_waits_retry(self):
+        class Plain:
+            def __init__(self, status, body):
+                self.status, self.body = status, body
+
+            def open(self, request, timeout):
+                response = io.BytesIO(self.body)
+                response.status = self.status
+                return response
+
+        with tempfile.TemporaryDirectory() as tmp:
+            w = host(tmp)
+            for status, body in [(503, b"Work queue depth exceeded"), (401, b""), (200, b"[]")]:
+                w.opener = Plain(status, body)
+                with self.assertRaises(worker.RPCFailure) as raised:
+                    w.rpc("getblockchaininfo")
+                self.assertEqual(raised.exception.code, -status)
+            w.opener = Plain(500, json.dumps(dict(result=None, error=dict(code=-28, message="Loading block index"))).encode())
+            with self.assertRaises(worker.RPCFailure) as raised:
+                w.rpc("getblockchaininfo")
+            self.assertEqual(raised.exception.code, -28, "Core's own error code is kept")
+            w.opener = Plain(200, json.dumps(dict(result=dict(blocks=7), error=None)).encode())
+            self.assertEqual(w.rpc("getblockchaininfo"), dict(blocks=7))
+
+    def test_names_that_become_paths_are_checked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Registration(request(), Path(tmp))
+            for name in ["../validator-1", "validator/1", "Validator-1", "", 7]:
+                w.q["registration"] = dict(name=name, address="10.0.0.2", operatorPublicKey="f" * 96, nodeId="a" * 40)
+                with self.assertRaisesRegex(worker.Failure, "registration-name"):
+                    w.register()
+            self.assertEqual((w.prepared, list(Path(tmp).rglob("*.json"))), (0, []))
+        with tempfile.TemporaryDirectory() as tmp:
+            w = host(tmp)
+            r = w.render()
+            self.assertTrue(w.project_files(r.stage)[0])
+            (r.stage.parent / "outside.yml").write_text("services: {}\n")
+            envs = (r.stage / ".envs").read_text()
+            inside = str(w.home / w.config_name / "dynamic-compose.yml")
+            self.assertIn(inside, envs)
+            (r.stage / ".envs").write_text(envs.replace(inside, str(w.home / ".." / "outside.yml")))
+            with self.assertRaisesRegex(worker.Failure, "dashmate-compose-file"):
+                w.project_files(r.stage)
+
     def test_dashmate_selects_services_and_the_tool_pins_their_images(self):
         with tempfile.TemporaryDirectory() as tmp:
             w = host(tmp, "wallet", pins=False)
