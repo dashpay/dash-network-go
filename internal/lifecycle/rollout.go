@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dashpay/dash-network-go/internal/node"
+	"github.com/dashpay/dash-network-go/internal/provision"
 	"github.com/dashpay/dash-network-go/internal/rollout"
 )
 
@@ -61,33 +62,143 @@ func serving(t node.Target, s samples) bool {
 	return len(s.problems) == 0 && s.core != nil && s.core.Synced && (t.Role != "validator" || (s.core.MasternodeState == "READY" && s.platform != nil && !s.platform.CatchingUp))
 }
 
-// resumeAdmission protects a journaled batch that was never withdrawn. The
-// journal records intent only, so resuming would take every untouched member
-// down now, in a fleet that may have degraded since the batch was admitted.
-// A member that is down or mid-replacement always takes precedence: the batch
-// is then reconciled exactly as journaled.
-func (e *execution) resumeAdmission(targets []node.Target, observed map[string]samples) error {
-	var fresh []node.Target
-	for _, t := range targets {
-		s := observed[t.Name]
-		if untouched(s) {
-			fresh = append(fresh, t)
-		} else if !serving(t, s) {
-			return nil
+// fault reports a refusal that names something wrong with the service asked
+// about. A busy host says nothing about its services, and an image other than
+// the one asked about is a service running on another.
+func fault(reason string) bool {
+	return reason != "" && reason != "running-image-drift" && !busyReason(reason)
+}
+
+// down reports a journaled batch member shown not to be serving: by its own
+// answer, or by a refusal that names a fault. Finishing its replacement takes
+// no voting power from the fleet.
+func down(t node.Target, s samples) bool {
+	if len(s.reasons) == len(s.problems) && slices.ContainsFunc(s.reasons, fault) {
+		return true
+	}
+	if s.core != nil && (!s.core.Synced || (t.Role == "validator" && s.core.MasternodeState != "READY")) {
+		return true
+	}
+	return s.platform != nil && s.platform.CatchingUp
+}
+
+// undisturbed reports a node observed on its previous images that serves with
+// the very processes the operation's baseline recorded: the rollout has not
+// reached it, and the journal without it stays true.
+func undisturbed(t node.Target, s samples, b provision.Preservation) bool {
+	if !serving(t, s) || !preservedCore(s.core, b) {
+		return false
+	}
+	if t.Role == "validator" {
+		for _, component := range []string{"drive", "tenderdash", "dapi", "gateway"} {
+			if s.platform.Containers[component] != b.Containers[component] || s.platform.Restarts[component] != b.Restarts[component] {
+				return false
+			}
 		}
 	}
-	if err := e.admission(fresh, observed, true); err != nil {
-		return fmt.Errorf("journaled batch not resumed: %w", err)
+	return true
+}
+
+// corePrevious reports a node whose Core may still run its previous image: it
+// neither answered on the journaled one nor was refused for a fault of its own
+// (stopped, or not ready on the new image). The host replaces such a
+// validator's Core only in the quiet part of the DKG cycle.
+func corePrevious(s samples) bool {
+	if s.core != nil {
+		return false
 	}
-	return nil
+	for i, problem := range s.problems {
+		if strings.HasPrefix(problem, "Core: ") && i < len(s.reasons) && fault(s.reasons[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// journaledBatch settles what a resume does with the batch the journal says
+// was being replaced. The journal records intent only, and the fleet may have
+// degraded since that batch was admitted, so each member is taken for what it
+// is now:
+//
+//   - A member that serves on the journaled images, or is shown to be down, is
+//     reconciled as journaled. Finishing it withdraws nothing.
+//   - A member the rollout never reached (it serves on its previous images,
+//     with the processes of the operation's baseline) leaves the batch, and
+//     the journal names its previous images again. It is withdrawn later, in
+//     a batch admitted against the fleet as it then is.
+//   - A member that could not be observed, or that answers in a way that fits
+//     neither, may still be serving. It is reconciled only if every quorum
+//     keeps more than two thirds without it. Otherwise it stays journaled:
+//     the members above are reconciled first, then the run stops (hold).
+//
+// quiet reports that a member's Core may still run its previous image, so the
+// blocks must be held from a quiet DKG window, as for a new Core batch.
+func (e *execution) journaledBatch(u UpgradePlan) (targets []node.Target, quiet bool, hold, err error) {
+	observed := e.runner.sample(e.ctx, e.p, e.r, 0)
+	journaled := slices.Clone(e.r.Upgrade.PendingNodes)
+	var returned []string
+	var doubtful []node.Target
+	doubt := map[string]bool{}
+	for _, t := range upgradeOrder(e.p, u.Scope) {
+		if !slices.Contains(journaled, t.Name) {
+			continue
+		}
+		s := observed[t.Name]
+		if serving(t, s) || down(t, s) {
+			continue
+		}
+		if untouched(s) {
+			previous := e.r
+			runtime := *e.r.Runtime
+			runtime.Images = cloneImages(e.r.Runtime.Images)
+			runtime.Images[t.Name] = cloneImages(u.From)[t.Name]
+			previous.Runtime = &runtime
+			if s = e.runner.observe(e.ctx, e.p, previous, t, 0); undisturbed(t, s, e.r.Upgrade.Baseline[t.Name]) {
+				// As it serves: a healthy validator, and a witness of its quorum.
+				observed[t.Name] = s
+				returned = append(returned, t.Name)
+				continue
+			}
+		}
+		doubtful, doubt[t.Name] = append(doubtful, t), true
+	}
+	if len(returned) > 0 {
+		e.r.Upgrade.PendingNodes = slices.DeleteFunc(slices.Clone(journaled), func(name string) bool { return slices.Contains(returned, name) })
+		for _, name := range returned {
+			e.r.Runtime.Images[name] = cloneImages(u.From)[name]
+			e.report("upgrade " + name + " was journaled but never reached; it returns to the queue")
+		}
+		if err = e.save(); err != nil {
+			return
+		}
+	}
+	if len(doubtful) > 0 {
+		if x := e.admission(doubtful, observed, journaled); x != nil {
+			var names []string
+			for _, t := range doubtful {
+				names = append(names, t.Name)
+			}
+			hold = fmt.Errorf("journaled batch not resumed: %s may still be serving, and the fleet cannot spare it: %w", strings.Join(names, ", "), x)
+		}
+	}
+	for _, name := range e.r.Upgrade.PendingNodes {
+		for _, t := range upgradeOrder(e.p, u.Scope) {
+			if t.Name == name && (hold == nil || !doubt[name]) {
+				targets = append(targets, t)
+				quiet = quiet || (u.Scope == "core" && t.Role == "validator" && corePrevious(observed[name]))
+			}
+		}
+	}
+	return
 }
 
 func (e *execution) batchAdmission(targets []node.Target, observed map[string]samples) error {
-	return e.admission(targets, observed, false)
+	return e.admission(targets, observed, nil)
 }
 
-// On a resume the batch members themselves cannot report the validator set.
-func (e *execution) admission(targets []node.Target, observed map[string]samples, resuming bool) error {
+// A journaled batch member that reports no validator set (it is down, or was
+// not observed) is not asked for one: it cannot report, and counts as lost.
+func (e *execution) admission(targets []node.Target, observed map[string]samples, journaled []string) error {
 	excluded := map[string]bool{}
 	for _, t := range targets {
 		if t.Role == "validator" {
@@ -106,7 +217,7 @@ func (e *execution) admission(targets []node.Target, observed map[string]samples
 	}
 	for _, t := range e.p.Validators() {
 		s := observed[t.Name]
-		if resuming && excluded[strings.ToLower(e.r.Deployment.Nodes[t.Name].ProTxHash)] {
+		if s.platform == nil && slices.Contains(journaled, t.Name) {
 			continue
 		}
 		if s.platform == nil || len(s.platform.Validators) < platformQuorumMinimum {
@@ -144,9 +255,8 @@ var hostBusyRetry = 3 * time.Second
 
 const hostBusyAttempts = 6
 
-func hostBusy(err error) bool {
-	return node.RefusalReason(err) == "host-busy"
-}
+func busyReason(reason string) bool { return reason == "host-busy" }
+func hostBusy(err error) bool       { return busyReason(node.RefusalReason(err)) }
 func (e *execution) miningCall(ctx context.Context, q node.Request) (o node.Observation, err error) {
 	for attempt := 1; ; attempt++ {
 		o, err = e.runner.Remote.Call(ctx, q)
@@ -162,17 +272,34 @@ func (e *execution) miningCall(ctx context.Context, q node.Request) (o node.Obse
 		}
 	}
 }
+
+// A new lease runs for fifteen minutes. One with less than this left is a
+// pause adopted from an interrupted run, with the expiry that run gave it.
+const adoptedLease = 10 * time.Minute
+
 func (e *execution) checkMining(u UpgradePlan, action string) error {
 	o, err := e.miningCall(e.ctx, e.miningRequest(u, action))
 	if err != nil {
 		return err
+	}
+	// The host answers a pause it already holds with that pause, unextended.
+	// Renew it before judging it, or a resume in the lease's last minutes
+	// gives up a pause it holds, with a validator's Core perhaps still down.
+	if p := o.MiningPause; action == "rollout-mining-pause" && p != nil && p.Paused && p.OperationID == u.ID && p.ExpiresAt < time.Now().Add(adoptedLease).Unix() {
+		if o, err = e.miningCall(e.ctx, e.miningRequest(u, "rollout-mining-renew")); err != nil {
+			return err
+		}
 	}
 	if o.MiningPause == nil || !o.MiningPause.Paused || o.MiningPause.OperationID != u.ID || o.MiningPause.ContainerID != e.r.Upgrade.MiningContainerID || o.MiningPause.ExpiresAt < time.Now().Add(2*time.Minute).Unix() {
 		return errors.New("owned mining lease lost; stop rollout")
 	}
 	return nil
 }
-func (e *execution) pauseRolloutMining(u UpgradePlan) error {
+
+// journalPause records the intent to pause before any request for it reaches
+// the miner host. Until it is journaled there is nothing to restore; a save
+// that failed leaves the journal's mining state as it was.
+func (e *execution) journalPause() error {
 	o, err := e.call(e.p.Miner(), "core-status", nil)
 	if err != nil {
 		return err
@@ -180,15 +307,26 @@ func (e *execution) pauseRolloutMining(u UpgradePlan) error {
 	if o.Core == nil || o.Core.Mining == nil || len(o.Core.Mining.ContainerID) != 64 {
 		return errors.New("owned mining baseline unavailable")
 	}
+	container, phase := e.r.Upgrade.MiningContainerID, e.r.Upgrade.MiningPhase
 	e.r.Upgrade.MiningContainerID = o.Core.Mining.ContainerID
-	e.r.Upgrade.MiningPhase = "pausing"
-	if err = e.save(); err != nil {
-		return err
+	// A pause the host once confirmed stays one: only a pause nobody ever
+	// confirmed may later be written off as never having arrived.
+	if phase != "paused" && phase != "resuming" {
+		e.r.Upgrade.MiningPhase = "pausing"
 	}
+	if err = e.save(); err != nil {
+		e.r.Upgrade.MiningContainerID, e.r.Upgrade.MiningPhase = container, phase
+	}
+	return err
+}
+
+// quiet: the blocks must stop in the quiet part of the DKG cycle, because a
+// validator's Core is replaced under this pause.
+func (e *execution) pauseRolloutMining(u UpgradePlan, quiet bool) error {
 	deadline := time.Now().Add(e.cycleWait())
 	for {
-		if u.Scope == "core" && len(e.r.Upgrade.PendingNodes) == 0 {
-			o, err = e.call(e.p.Miner(), "core-status", nil)
+		if quiet {
+			o, err := e.call(e.p.Miner(), "core-status", nil)
 			if err != nil {
 				return err
 			}
@@ -202,32 +340,43 @@ func (e *execution) pauseRolloutMining(u UpgradePlan) error {
 				continue
 			}
 		}
-		if err = e.checkMining(u, "rollout-mining-pause"); err != nil {
+		if err := e.checkMining(u, "rollout-mining-pause"); err != nil {
 			return err
 		}
-		if u.Scope != "core" || len(e.r.Upgrade.PendingNodes) > 0 {
+		if !quiet {
 			break
 		}
-		o, err = e.call(e.p.Miner(), "core-status", nil)
+		o, err := e.call(e.p.Miner(), "core-status", nil)
 		if err == nil && o.Core != nil && quietDKG(o.Core.Height) {
 			break
 		}
 		if err = e.resumeRolloutMining(u); err != nil {
 			return err
 		}
+		e.r.Upgrade.MiningPhase = "pausing"
 	}
 	e.runner.miningPaused = true
 	e.r.Upgrade.MiningPhase = "paused"
 	e.report("owned mining paused for the reviewed upgrade")
 	return e.save()
 }
+
+// A pause that was journaled but never confirmed, and of which the miner host
+// holds no lease, never arrived: there is nothing to restore, and the journal
+// must not go on claiming a pause (it would block a superseding plan).
 func (e *execution) resumeRolloutMining(u UpgradePlan) error {
+	unconfirmed := e.r.Upgrade.MiningPhase == "pausing"
 	e.r.Upgrade.MiningPhase = "resuming"
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	o, err := e.miningCall(ctx, e.miningRequest(u, "rollout-mining-resume"))
 	if err == nil && (o.MiningPause == nil || o.MiningPause.Paused || o.MiningPause.ContainerID != e.r.Upgrade.MiningContainerID || o.MiningPause.OperationID != u.ID) {
 		err = errors.New("mining resume unverified")
+	}
+	if unconfirmed && node.RefusalReason(err) == "mining-owner-or-drift" {
+		e.runner.miningPaused = false
+		e.r.Upgrade.MiningPhase = "resumed"
+		return nil
 	}
 	if err == nil {
 		e.runner.miningPaused = false
@@ -268,22 +417,27 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 			held = held || (!e.r.Upgrade.Completed[t.Name] && t.Name != e.p.Miner().Name)
 		}
 		if !held {
+			// A pause that was journaled but never reached the host left no
+			// lease there: resumeRolloutMining clears that one by itself.
 			if err = e.resumeRolloutMining(u); err != nil {
-				// A pause that was journaled but never reached the host left no lease there.
-				if phase != "pausing" || node.RefusalReason(err) != "mining-owner-or-drift" {
-					return
-				}
-				err = nil
-				e.r.Upgrade.MiningPhase = "resumed"
+				return
 			}
 			if err = e.save(); err != nil {
 				return
 			}
 		}
 	}
-	begin := func() error {
+	begin := func(quiet bool) error {
+		// A pause an interrupted run journaled is already this operation's to
+		// restore. A new one becomes so when its intent is journaled: a failure
+		// before that has nothing to resume, and must not leave the journal
+		// claiming a resume in progress.
+		owned = miningHeld(e.r.Upgrade.MiningPhase)
+		if x := e.journalPause(); x != nil {
+			return x
+		}
 		owned = true
-		if x := e.pauseRolloutMining(u); x != nil {
+		if x := e.pauseRolloutMining(u, quiet); x != nil {
 			return x
 		}
 		// Capture immutable request intent before workers or journal checkpoints.
@@ -299,13 +453,21 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 	}
 	for {
 		var targets []node.Target
-		if len(e.r.Upgrade.PendingNodes) > 0 {
-			for _, name := range e.r.Upgrade.PendingNodes {
-				for _, t := range upgradeOrder(e.p, u.Scope) {
-					if t.Name == name {
-						targets = append(targets, t)
-					}
+		// A new Core batch is withdrawn in a quiet DKG window. A journaled one
+		// needs the window only while a member's Core is still to be replaced.
+		quiet := u.Scope == "core"
+		var hold error
+		journaled := len(e.r.Upgrade.PendingNodes) > 0
+		if journaled {
+			if targets, quiet, hold, err = e.journaledBatch(u); err != nil {
+				return
+			}
+			if len(targets) == 0 {
+				if err = hold; err != nil {
+					return
 				}
+				// Nothing of the batch had been reached: schedule anew.
+				continue
 			}
 		} else {
 			for _, t := range upgradeOrder(e.p, u.Scope) {
@@ -336,7 +498,7 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 			}
 		}
 		if !minerBatch && !owned && (u.Rollout.PauseMining || u.Scope == "core") {
-			if err = begin(); err != nil {
+			if err = begin(quiet); err != nil {
 				return
 			}
 		}
@@ -345,12 +507,7 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 				return
 			}
 		}
-		if len(e.r.Upgrade.PendingNodes) > 0 {
-			if err = e.resumeAdmission(targets, e.runner.sample(e.ctx, e.p, e.r, 0)); err != nil {
-				return
-			}
-		}
-		if len(e.r.Upgrade.PendingNodes) == 0 {
+		if !journaled {
 			if err = liveScope(e.ctx, e.p, e.r, e.runner.Cloud); err != nil {
 				return
 			}
@@ -421,6 +578,11 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 			if err = e.settle(targets...); err != nil {
 				return
 			}
+		}
+		// The members shown to be down are back. One that may still be serving
+		// stays journaled, and the batch with it: the run stops for that member.
+		if err = hold; err != nil {
+			return
 		}
 		if owned {
 			if err = e.checkMining(u, "rollout-mining-status"); err != nil {

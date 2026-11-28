@@ -62,23 +62,7 @@ func (r Runner) sample(ctx context.Context, p Plan, record provision.Record, ref
 				return
 			}
 			defer func() { <-limit }()
-			s := samples{}
-			o, err := r.Remote.Call(ctx, runtimeRequest(p, record, t, "core-status"))
-			if err != nil {
-				s.failed("Core", err)
-			} else {
-				s.core = o.Core
-			}
-			if t.Role == "validator" {
-				q := runtimeRequest(p, record, t, "platform-status")
-				q.ReferenceHeight = reference
-				o, err = r.Remote.Call(ctx, q)
-				if err != nil {
-					s.failed("Platform", err)
-				} else {
-					s.platform = o.Platform
-				}
-			}
+			s := r.observe(ctx, p, record, t, reference)
 			mu.Lock()
 			result[t.Name] = s
 			mu.Unlock()
@@ -86,6 +70,28 @@ func (r Runner) sample(ctx context.Context, p Plan, record provision.Record, ref
 	}
 	wg.Wait()
 	return result
+}
+
+// observe asks one node for its services on the images the record names.
+func (r Runner) observe(ctx context.Context, p Plan, record provision.Record, t node.Target, reference int64) samples {
+	s := samples{}
+	o, err := r.Remote.Call(ctx, runtimeRequest(p, record, t, "core-status"))
+	if err != nil {
+		s.failed("Core", err)
+	} else {
+		s.core = o.Core
+	}
+	if t.Role == "validator" {
+		q := runtimeRequest(p, record, t, "platform-status")
+		q.ReferenceHeight = reference
+		o, err = r.Remote.Call(ctx, q)
+		if err != nil {
+			s.failed("Platform", err)
+		} else {
+			s.platform = o.Platform
+		}
+	}
+	return s
 }
 
 // Doctor makes two independent observations. No journal write, container command,

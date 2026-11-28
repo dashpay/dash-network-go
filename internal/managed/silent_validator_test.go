@@ -127,8 +127,14 @@ func TestRolloutCountsValidatorsThatAreOffTheChainAsLostVotingPower(t *testing.T
 	if err == nil || !strings.Contains(err.Error(), "lacks observed >2/3 voting power") {
 		t.Fatal(err)
 	}
-	if got := applied(b); len(got) != 0 || len(b.paused) != 0 || record.MiningPhase != "resumed" {
+	if got := applied(b); len(got) != 0 || len(b.paused) != 0 || record.MiningPhase != "" {
 		t.Fatal(got, b.paused, record.MiningPhase)
+	}
+	// A batch that is refused stops nobody's blocks.
+	for _, q := range b.calls {
+		if q.Action == "mining_pause" {
+			t.Fatal("miners stopped for a batch that was never admitted")
+		}
 	}
 }
 

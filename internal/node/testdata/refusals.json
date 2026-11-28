@@ -4,5 +4,7 @@
   "mining-host-busy": "{\"error\": \"preflight:host-busy\"}",
   "mining-never-paused": "{\"error\": \"preflight:mining-owner-or-drift\"}",
   "core-image-drift": "{\"error\": \"core-status:running-image-drift\"}",
-  "platform-image-drift": "{\"error\": \"platform-status:running-image-drift\"}"
+  "platform-image-drift": "{\"error\": \"platform-status:running-image-drift\"}",
+  "core-stopped": "{\"error\": \"core-status:core-not-running\"}",
+  "platform-stopped": "{\"error\": \"platform-status:platform-not-running\"}"
 }
