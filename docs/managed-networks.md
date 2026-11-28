@@ -228,32 +228,21 @@ that the controller and its remote operations have stopped, then use
 --confirm-runner-stopped`. Resume the exact existing plan. Do not remove ownership
 or operation files to make a mismatch disappear.
 
-## Actions and UI
+## Where operations run
 
-`Operate existing Moutai or managed testnet` runs the same commands from trusted
-main, with separate `testnet-operations`/`devnet-operations` environments, scoped
-OIDC roles, private artifact storage and verified SSH trust. It is inert until
-those dependencies are configured; the workflow is not live-proved merely by CI.
+The [status console](https://github.com/dashpay/status) and operators run these
+same commands with the `dashnet` executable; this repository has no workflow that
+does (see [where operations run](lifecycle.md#where-operations-run)). Keep
+production SSH authority network-scoped rather than sharing a general
+infrastructure key with every runner.
 
-Configure the role's maximum session duration to allow the requested 7,200
-seconds. The CLI stops after 110 minutes, ahead of the 120-minute job/credential
-limit, so it can checkpoint and release its claim. A large serial fleet with
-four-minute observation windows can require more than one run. Resume the same
-operation, plan and compatible binary; do not shorten the health window simply
-to fit one job. Keep production SSH authority network-scoped rather than copying
-a general infrastructure key into an Actions environment.
+A large serial fleet with four-minute observation windows can need more than one
+invocation's `--timeout`. Resume the same operation, plan and compatible binary;
+do not shorten the health window to fit one run.
 
-Artifacts are private under `managed/<network>/`: `existing.json`, reviewed
-`snapshot.json`, optional `candidates.json`, reviewed `plan.json`, and
-`known_hosts`. Results/logs go under `operations/<run>-<attempt>`. Import and plan
-outputs are **not automatically promoted** into privileged input artifacts.
-Public Actions logs only show coarse stage names and success/failure.
-
-The authenticated dashboard dispatches these same workflows and shows their
-capability/health limits. Public visitors get an allowlisted read-only projection,
-not raw imported snapshots. UI/authentication are in the companion
-[status PR #6](https://github.com/dashpay/status/pull/6); real login requires an
-operator-owned GitHub application and explicit per-network grants.
+Import and plan outputs are **not automatically promoted** into inputs for a
+mutation: review them first. Public visitors of the console get an allowlisted
+read-only projection, not raw imported snapshots.
 
 ## Evidence boundary
 

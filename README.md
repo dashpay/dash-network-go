@@ -1,6 +1,6 @@
 # Dash Network Go
 
-A ground-up Dash network manager for **humans, GitHub Actions, and agents**.
+A ground-up Dash network manager for **humans, agents, and the status console**.
 No Terraform, Ansible, Dashmate installation, or OpenClaw is required by this CLI.
 Node services are nonetheless **dashmate's own**: each node's release renders them
 with its pinned dashmate helper image, and they run from that release's dashmate
@@ -206,19 +206,11 @@ are not the shared journal; EC2 provisioning stores that separately in DynamoDB.
   example validation, four platform binaries, and an isolated Ubuntu recipe smoke
   test. Tests use an in-process OCI registry, fake AWS clients, and loopback SSH;
   the recipe fixture mocks metadata/packages/Docker. No live cloud access.
-- **Plan network (read-only):** manually resolve the checked-in example images
-  and preview a scoped operation. Publishes the lock and plan plus a job summary.
-  Registry access is anonymous; there is no cloud role or mutation step.
-
-- **Operate managed devnet:** main-branch-only, protected-environment execution
-  using OIDC, reviewed private plans, explicit plan confirmation and the same CLI.
-  Private reports stay in S3/DynamoDB, never public Actions artifacts. Inert until
-  separately configured; see [setup](docs/lifecycle.md#github-actions-execution).
-- **Existing networks:** separate Moutai/testnet environment policies, reviewed
-  enrollment and management inputs; see [managed operations](docs/managed-networks.md).
-- **New Core fullnodes:** the allocation workflow includes existing-chain join
-  planning/execution, with a separate protected testnet allocation environment.
-  This does not register a new validator or expand an enrolled fleet implicitly.
+- **No workflow here operates a network.** Operators, agents and the
+  [status console](https://github.com/dashpay/status) run the `dashnet`
+  executable themselves, with their own credentials; see
+  [where operations run](docs/lifecycle.md#where-operations-run). No workflow in
+  this repository holds a cloud role, an SSH key or any other fleet credential.
 - **Container contracts:** real Core wallet/registration/recovery and real
   Tenderdash/Envoy/DAPI configuration/TLS/gRPC; no AWS access or fleet-health claim.
 - **Core compatibility:** the Core-facing code against a real `dashd` of each

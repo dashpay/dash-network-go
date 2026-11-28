@@ -24,6 +24,23 @@ import (
 	"github.com/dashpay/dash-network-go/internal/transport"
 )
 
+type claimReleaser interface {
+	Release(context.Context, managed.Fleet, string) error
+}
+
+// unlock reports the claim it released the way every other managed command
+// reports its result: to --out when given, otherwise to standard output.
+// Nothing is reported for a claim that was not released.
+func unlock(ctx context.Context, store claimReleaser, f managed.Fleet, owner string, out io.Writer, output string) error {
+	if e := store.Release(ctx, f, owner); e != nil {
+		return e
+	}
+	return emit(out, output, struct {
+		Network       string `json:"network"`
+		ReleasedOwner string `json:"releasedOwner"`
+	}{f.Metadata.Name, owner})
+}
+
 func runManaged(ctx context.Context, args []string, out, stderr io.Writer) error {
 	command := args[0]
 	fs := flag.NewFlagSet(command, flag.ContinueOnError)
@@ -223,7 +240,7 @@ func runManaged(ctx context.Context, args []string, out, stderr io.Writer) error
 		}{r, owner})
 	}
 	if command == "managed-unlock" {
-		return store.Release(ctx, f, expectedOwner)
+		return unlock(ctx, store, f, expectedOwner, out, output)
 	}
 	if command == "managed-plan" {
 		record, owner, e := store.Read(ctx, f)

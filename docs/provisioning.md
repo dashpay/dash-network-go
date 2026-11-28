@@ -272,10 +272,11 @@ permissions. IAM restrictions are defense in depth; these action names alone are
 **not** a ready-to-deploy least-privilege policy. There is no `iam:PassRole`, node
 IAM profile, security-group mutation, termination, or journal deletion call here.
 
-The planning workflow remains read-only. Before wiring production credentials, use
-trusted-ref/environment-scoped OIDC policies, protected environments, and
-per-network `concurrency` with `cancel-in-progress: false`. DynamoDB provides the
-cross-terminal/Actions exclusion that GitHub concurrency alone cannot provide.
+No workflow in this repository holds cloud credentials. Before wiring production
+credentials into any automation, use trusted-ref/environment-scoped OIDC
+policies, protected environments, and per-network `concurrency` with
+`cancel-in-progress: false`. DynamoDB provides the exclusion between runners
+that a CI system's own concurrency control cannot provide.
 Private plans, inventories, and journals must not be placed in public workflow
 logs, summaries, or downloadable artifacts. An authenticated status view will
 need a separate authorized operator-data path; it must never publish this record

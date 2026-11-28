@@ -68,6 +68,40 @@ func TestPaginationAndExactScope(t *testing.T) {
 	}
 }
 
+// The chain type reaches the public projection unchanged, and a snapshot is
+// read back from a file: only the two types Collect can produce are valid.
+func TestSnapshotChainType(t *testing.T) {
+	n := testutil.Network(t)
+	c := &cloud{fn: func(*ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+		return &ec2.DescribeInstancesOutput{}, nil
+	}}
+	collected, err := inventory.Collect(context.Background(), n, identity{n.AWS.AccountID}, c, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, x := range []struct {
+		chain string
+		valid bool
+	}{
+		{collected.Chain.Type, true},
+		{"devnet", true},
+		{"testnet", true},
+		{"", false},
+		{"mainnet", false},
+		{"Devnet", false},
+		{"devnet ", false},
+		{"<b>devnet</b>", false},
+	} {
+		t.Run(x.chain, func(t *testing.T) {
+			s := collected
+			s.Chain.Type = x.chain
+			if err := s.Validate(); (err == nil) != x.valid {
+				t.Fatalf("valid=%v, got %v", x.valid, err)
+			}
+		})
+	}
+}
+
 func TestFailureCannotMasqueradeAsCompleteInventory(t *testing.T) {
 	n := testutil.Network(t)
 	for _, mode := range []string{"page-fails", "wrong-network", "repeated-token", "duplicate-id"} {

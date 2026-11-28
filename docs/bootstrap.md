@@ -136,10 +136,10 @@ image layers and directories. Application health remains `unknown` throughout.
 
 ## Actions and evidence boundary
 
-The command can run on an appropriately connected Actions runner using OIDC AWS
-credentials plus explicitly provisioned SSH identity/trust. No deployment workflow
-or fleet credentials are enabled by this PR. Do not publish keys, trust files,
-private plans, operation records or detailed logs as public workflow artifacts.
+The command runs wherever AWS credentials and explicitly provisioned SSH
+identity/trust are available. This repository has no deployment workflow and
+holds no fleet credentials. Do not publish keys, trust files, private plans,
+operation records or detailed logs as public workflow artifacts.
 
 Tests cover fake-AWS/journal recovery, actual loopback SSH authentication and
 cancellation, output bounds, and the actual recipe in a disposable Ubuntu

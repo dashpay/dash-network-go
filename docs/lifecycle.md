@@ -314,54 +314,37 @@ There is no generalized destroy/cleanup executor. Existing-state image changes u
 the separate [upgrade executor](upgrades.md). Do not use this create profile to upgrade managed testnet or live
 legacy networks.
 
-## GitHub Actions execution
+## Where operations run
 
-[`Operate managed devnet`](../.github/workflows/operate.yml) invokes the same
-`provision`, `bootstrap`, `deploy`, `doctor` and `stop` CLI commands. It only runs
-from `main`; PR workflows never receive fleet credentials. It is intentionally
-inert until an administrator configures:
+Every command above is run with the `dashnet` executable by whoever holds the
+credentials: an operator or agent at a terminal, or the
+[status console](https://github.com/dashpay/status), which ships its own copy of
+this engine and runs it on its server. This repository has no workflow that
+operates a network, and none of its workflows holds a cloud role or an SSH key.
 
-- Protected **`devnet-operations`** environment, allowed main-branch deployments,
-  required reviewer policy, and narrowly scoped OIDC role trust for this repo and
-  environment. IAM must constrain exact account/network and state/artifact paths.
-- Environment variable `DASHNET_AWS_REGION` and optionally `DASHNET_RUNNER`
-  (a runner label with private VPC reachability). Role maximum session duration
-  must permit two hours.
-- Environment secrets `DASHNET_AWS_ROLE`, `DASHNET_ARTIFACT_BUCKET` (private
-  infrastructure identifiers, masked in this public repository), `DASHNET_SSH_KEY`,
-  and independently verified host trust in
-  the private bundle; use separate credentials/policy for managed testnet later.
-- Versioned private S3 paths `networks/DEVNET_NAME/ec2-plan.json`,
-  `bootstrap-plan.json`, `deployment.json`, `known_hosts`. Restrict writes as
-  strongly as SSH trust itself. Upload reviewed stage artifacts; deployment plans
-  are generated only after bootstrap. Do not let untrusted PRs replace bundles.
+The shared DynamoDB claim coordinates every runner, whoever started it. Keep
+private plans, trust files, keys and reports out of anything public.
 
-Dispatch the exact network/action and reviewed plan ID. GitHub concurrency queues
-same-network runs; the DynamoDB claim also coordinates local humans/agents. Reports
-are uploaded under private `operations/NETWORK/RUN_ID-ATTEMPT.json`. No private
-plan, trust file, key or report is published as a GitHub artifact. SSH files are
-removed on step exit. The public job summary only identifies network/action/result.
-Public live logs
-forward only exact stage names; full operator diagnostics stay in the private S3
-operation log. Workflow-dispatch network names themselves are public metadata;
-use a private operations repository if those names are confidential.
+Retain the exact executable for resume. A later revision with a changed recipe
+refuses the old plan; recover with the retained matching binary, never by
+rewriting IDs.
 
-Retain the exact executable for resume. A later main revision with a changed
-recipe refuses the old plan; recover with the cached matching binary locally
-(or a separately reviewed workflow pinned to that binary), never by rewriting IDs.
-Dashboard or GitHub availability is not required for the terminal path. No OIDC
-role or environment for existing Moutai/testnet is implicitly provisioned. The
-disposable acceptance proof uses separate, temporary authority; it is not a
-production workflow credential.
+Workflows that ran these commands from GitHub Actions were removed on
+2026-11-27: `operate.yml`, `managed.yml`, `console-operation.yml`, a read-only
+`plan.yml` and the AWS acceptance job in CI. The first four were never configured
+and have no run in this repository's history. The acceptance job was the harness
+of the [2026-09-24 proof](integrated-validation-2026-09-24.md), run against a
+disposable fleet with temporary credentials; that fleet, its role, its secret and
+its GitHub environment were deleted when it finished.
 
 ### OIDC subject format
 
-Inspect `gh api repos/dashpay/dash-network-go/actions/oidc/customization/sub`
-before writing IAM trust. This repository currently uses GitHub's immutable
-owner/repository subject: `sub_claim_prefix` is
+Kept for whoever gives a workflow here a cloud role again. Inspect
+`gh api repos/dashpay/dash-network-go/actions/oidc/customization/sub`
+before writing IAM trust. In September 2026 this repository used GitHub's
+immutable owner/repository subject: `sub_claim_prefix` was
 `repo:dashpay@11511719/dash-network-go@1384209245`. An environment job appends
 `:environment:ENVIRONMENT_NAME`. The older name-only `repo:dashpay/dash-network-go`
-subject does not match this repository. Bind the exact observed prefix and
-protected environment, with audience `sts.amazonaws.com`; never use a broad
-repository/organization wildcard to get past a failed authentication. Never print
-the raw OIDC token. Check these settings again if authority is deliberately moved.
+subject did not match. Bind the exact observed prefix and protected environment,
+with audience `sts.amazonaws.com`; never use a broad repository/organization
+wildcard to get past a failed authentication. Never print the raw OIDC token.
