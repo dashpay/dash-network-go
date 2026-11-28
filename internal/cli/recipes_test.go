@@ -28,7 +28,7 @@ func TestRecipeDigestsChangeOnlyOnPurpose(t *testing.T) {
 		"mining (worker.py, observer.py, mining.py)":   {node.MiningDigest(), "8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c"},
 		"join (worker.py, join.py)":                    {node.JoinRecipeDigest(), "1ff9859e7c92cbaefb7c56868738bc0c225b007e044bd8af9e1aa8b26f4815dd"},
 		"managed (managed/worker.py)":                  {managed.RecipeDigest(), "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308"},
-		"seed TLS (seedtls/worker.py, renew.py)":       {seedtls.RecipeDigest(), "838e1e151f8489036c0a4e76f82c451f3f8ef697a311757543fcbef249fb4ac4"},
+		"seed TLS (seedtls/worker.py, renew.py)":       {seedtls.RecipeDigest(), "f72d50f0351f9692b080faa6212cc010b26a5fc963784464c8f5a32b0823cddd"},
 	} {
 		if pair[0] != pair[1] {
 			t.Errorf("%s recipe is now %s, pinned %s", name, pair[0], pair[1])
