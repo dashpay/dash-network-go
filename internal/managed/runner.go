@@ -144,7 +144,15 @@ func (r Runner) Enroll(ctx context.Context, s Snapshot) (record Record, err erro
 		return record, errors.New("already in managed operation; enrollment is not redeployment")
 	}
 	if record.Instances == nil {
+		// A record from before instances were pinned enrolled names alone.
+		// Pin each of them to the instance it names now: an empty map would
+		// turn every earlier enrollment into none the moment one target is added.
 		record.Instances = map[string]string{}
+		for _, t := range f.Targets {
+			if record.Enrolled[t.Name] {
+				record.Instances[t.Name] = t.InstanceID
+			}
+		}
 	}
 	// An already enrolled network can enroll targets added (or replaced) since.
 	record.SnapshotID = s.ID
@@ -166,10 +174,25 @@ func (r Runner) Enroll(ctx context.Context, s Snapshot) (record Record, err erro
 		}
 		r.report("enrolled " + t.Name + "; services unchanged")
 	}
-	record.Phase = "enrolled"
+	// Enrolling a newcomer does not undo a finished operation: its plan must
+	// still replay as complete, read-only.
+	if record.Phase != "complete" {
+		record.Phase = "enrolled"
+	}
 	record.Revision++
 	err = r.Store.Save(ctx, f, record, r.Owner)
 	return
+}
+
+// enrolled refuses implicit enrollment: every target a plan changes, and
+// every miner it pauses, completed explicit enrollment as this instance.
+func (p Plan) enrolled(record Record) error {
+	for _, t := range p.Snapshot.Fleet.Targets {
+		if (p.Selects(t) || (p.miningPolicy() != nil && slices.Contains(p.miningPolicy().Miners, t.Name))) && !record.IsEnrolled(t) {
+			return errors.New("finish explicit enrollment first")
+		}
+	}
+	return nil
 }
 func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) {
 	if err = p.Validate(); err != nil {
@@ -179,15 +202,15 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 	if err = r.check(ctx, f); err != nil {
 		return
 	}
-	// Refuse implicit enrollment when executing a plan.
+	// Refuse implicit enrollment when executing a plan: before claiming (a
+	// claim on a network nobody enrolled would create its record) and again
+	// below on the record the claim returned, which is the one that counts.
 	prior, _, err := r.Store.Read(ctx, f)
 	if err != nil {
 		return
 	}
-	for _, t := range f.Targets {
-		if (p.Selects(t) || (p.miningPolicy() != nil && slices.Contains(p.miningPolicy().Miners, t.Name))) && !prior.IsEnrolled(t) {
-			return record, errors.New("finish explicit enrollment first")
-		}
+	if err = p.enrolled(prior); err != nil {
+		return
 	}
 	record, err = r.Store.Acquire(ctx, f, p.Snapshot, r.Owner)
 	if err != nil {
@@ -210,6 +233,9 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 			err = errors.Join(err, e)
 		}
 	}()
+	if err = p.enrolled(record); err != nil {
+		return
+	}
 	// Recover an owned pause after controller loss, never a foreign pause.
 	if len(miningTargets(p)) > 0 && !fleetPause(p) && p.Rollout == nil {
 		if err = r.resumeMining(p); err != nil {
@@ -414,6 +440,12 @@ func (r Runner) verify(ctx context.Context, p Plan, record Record) error {
 				}
 			}
 			return nil
+		}
+		// Waiting cannot repair a fork, and the validator that showed it may
+		// not answer the next round: a gate that then passed would have
+		// forgotten what it saw.
+		if fork := disagreement(h); fork != "" {
+			return errors.New("managed health gate stopped: " + fork)
 		}
 		r.report("managed health gate waiting: " + strings.Join(h.Problems, "; "))
 		if e = r.wait(check, 15*time.Second); e != nil {

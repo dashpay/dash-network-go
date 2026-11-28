@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -200,10 +201,19 @@ func (d Dynamo) Acquire(ctx context.Context, f Fleet, s Snapshot, owner string) 
 	if e != nil {
 		return r, e
 	}
+	// The claim is written. A caller that gets an error does not know it holds
+	// one and will never release it: give it back, or say that it remains.
 	if o == nil {
-		return r, errors.New("claim response lost")
+		e = errors.New("claim response lost")
+	} else if r, e = decode(f, o.Attributes); e == nil {
+		return r, nil
 	}
-	return decode(f, o.Attributes)
+	c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if x := d.Release(c, f, owner); x != nil {
+		e = errors.Join(e, fmt.Errorf("runner claim %s remains: %w", owner, x))
+	}
+	return r, e
 }
 func (d Dynamo) Save(ctx context.Context, f Fleet, r Record, owner string) error {
 	if e := r.Validate(f); e != nil {

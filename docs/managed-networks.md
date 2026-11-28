@@ -69,7 +69,12 @@ discovered second seed) or replace an instance: new or replaced targets start
 unenrolled, and `managed-enroll` on an already enrolled network enrolls only
 those targets, keeping the previous operation ID for the next plan. Each
 enrollment pins the instance ID, so a replacement under the same name must be
-enrolled before it can be operated.
+enrolled before it can be operated. A record written before instances were
+pinned keeps every target it enrolled by name: the first later enrollment pins
+each of them to the instance the manifest names then. Enrolling after a
+finished operation leaves it finished, so its plan still replays read-only.
+A plan is refused unless every target it changes and every miner it pauses is
+enrolled in the record its own claim returned.
 
 Host keys must be independently verified and stored under the existing CLI alias
 `<instance-id>.<region>.<account-id>.dashnet`. Reusing a verified key from an existing
@@ -128,6 +133,16 @@ backed-up runtime delta. Core process and native Core/Tor fingerprints are prese
 when Core is outside scope. Core upgrades preserve configuration/genesis and
 require readiness after the expected process replacement. Unplanned protocol changes
 stop verification; migrated data is never blindly downgraded.
+
+The network, not an operation, activates a Platform protocol version, and a
+host reports the version its Tenderdash started with. After an activation the
+new version therefore shows on each validator when its Tenderdash next
+restarts, usually as the operation replaces it. An ordinary operation accepts
+exactly that on each validator: the one version after the one in its plan. A
+lower version, a second step, or a step back between two samples is still a
+changed identity and stops verification. An operation that an activation
+stopped under an earlier build resumes with its own plan. `managed-doctor`,
+which runs under no plan, still reports any difference from its snapshot.
 
 Drive is Tenderdash's ABCI dependency. Replacing Drive deliberately stops the
 selected Tenderdash process before disconnecting ABCI, then starts it after the
@@ -191,7 +206,22 @@ two-thirds** Platform voting-power gate. Unknown external testnet participants
 are not presumed healthy to justify withdrawing our nodes. If the managed subset
 cannot establish this margin, stop and expand independently verified observation
 coverage or implement a reviewed network-specific policy—not an override button.
+A validator that is itself unhealthy is lost voting power in every quorum the
+others report and is not asked for a quorum of its own: one that fell behind
+still reports the membership it last saw.
 
+Validators are compared block for block at the lowest Platform height a healthy
+validator reports. A validator that is stuck or catching up is asked for the
+same height and reports no block until it reaches it; it does not lower the
+comparison to a height the chain left behind. Two different blocks at one
+height are a fork of the fleet, reported once and under no validator's name,
+whoever showed the second block and however healthy that validator is. A
+health gate that sees one stops; it does not wait for a later sample in which
+the witness may no longer answer. Waiting is for what waiting can cure: a host
+that could not be read, or a validator that is still catching up.
+
+A runner whose claim was written but answered with something it cannot use
+gives the claim back before it reports the error, or names it if it could not.
 A hard-killed runner retains its claim. Inspect `managed-operation`, establish
 that the controller and its remote operations have stopped, then use
 `managed-unlock --manifest existing.json --expected-owner ID

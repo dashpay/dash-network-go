@@ -11,22 +11,37 @@ import (
 const readinessPoll = 15 * time.Second
 const progressTimeout = 10 * time.Minute
 
+// referenceHeight is the Platform height at which the validators' blocks are
+// compared: the lowest one a healthy validator reports, so that every healthy
+// validator has that block. A validator that is stuck or still catching up
+// answers too, with a height the chain has left behind; it must not pull the
+// comparison down to where a later fork cannot show. It is asked for the same
+// height and reports no block until it gets there. Only when no validator is
+// healthy does the lowest reported height serve: two blocks still show a fork.
 func referenceHeight(s Snapshot) int64 {
-	var n int64
+	var healthy, reported int64
 	for _, t := range s.Fleet.Targets {
-		if t.Role == "validator" {
-			h := s.Nodes[t.Name].Chain.PlatformHeight
-			if h > 0 && (n == 0 || h < n) {
-				n = h
-			}
+		if t.Role != "validator" {
+			continue
+		}
+		o := s.Nodes[t.Name]
+		h := o.Chain.PlatformHeight
+		if h > 0 && (reported == 0 || h < reported) {
+			reported = h
+		}
+		if h > 0 && (healthy == 0 || h < healthy) && o.Healthy(t) == nil {
+			healthy = h
 		}
 	}
-	return n
+	if healthy > 0 {
+		return healthy
+	}
+	return reported
 }
 
 // agreementHealth is the batch gate that asks for no new block: one sample for
 // health and identity, then one that reads every validator's block at a height
-// they have all reached. A host reports a Platform block hash only for such a
+// every healthy one has reached. A host reports a Platform block hash only for such a
 // reference height, so a single unreferenced sample can never show agreement.
 func (r Runner) agreementHealth(ctx context.Context, baseline Snapshot, p Plan, label string) Health {
 	first := Observe(ctx, baseline.Fleet, r.Remote, 0)
@@ -81,17 +96,32 @@ func (r Runner) readinessHealth(ctx context.Context, p Plan) (Health, error) {
 		}
 		// Detect regressions between polls even if still above the original sample.
 		continuity := assessHealth(baseline, previous, second, &p, "readiness", false)
+		// Two blocks at one height were seen, by whoever: the validator that
+		// showed the second one may be unhealthy, and may be gone by the next
+		// round. What was witnessed is not unseen by waiting.
+		if fork := disagreement(continuity); fork != "" {
+			return continuity, errors.New("readiness continuity failed: " + fork)
+		}
 		for _, problem := range continuity.Problems {
-			// A host that could not be observed this round proves nothing about
-			// the chain: its empty answer is not a fork or a stall. It stays
-			// unhealthy and is sampled again; only an observed regression ends
-			// the wait.
 			if name, _, found := strings.Cut(problem, ": "); found {
-				if t, known := targets[name]; known && second.Nodes[name].Healthy(t) != nil {
-					continue
+				if t, known := targets[name]; known {
+					o := second.Nodes[name]
+					// A host that could not be observed this round, or only in
+					// part, proves nothing about the chain: its empty answer is
+					// not a changed identity or a stall. It stays unhealthy and
+					// is sampled again.
+					if o.Error != "" || len(o.Problems) > 0 {
+						continue
+					}
+					// A host that answered in full and is unhealthy (catching
+					// up, not READY) is its own stall, and waiting is the remedy.
+					// An identity it reports in full is what it is.
+					if o.Healthy(t) != nil && !strings.Contains(problem, "identity/configuration/protocol changed") {
+						continue
+					}
 				}
 			}
-			if strings.Contains(problem, "identity/configuration/protocol changed") || strings.Contains(problem, "consensus block disagreement") || strings.Contains(problem, "not advancing") || strings.Contains(problem, "PoSe penalty increased") {
+			if strings.Contains(problem, "identity/configuration/protocol changed") || strings.Contains(problem, "not advancing") || strings.Contains(problem, "PoSe penalty increased") {
 				return continuity, errors.New("readiness continuity failed: " + problem)
 			}
 		}
