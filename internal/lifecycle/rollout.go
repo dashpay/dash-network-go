@@ -363,10 +363,16 @@ func (e *execution) pauseRolloutMining(u UpgradePlan, quiet bool) error {
 
 // A pause that was journaled but never confirmed, and of which the miner host
 // holds no lease, never arrived: there is nothing to restore, and the journal
-// must not go on claiming a pause (it would block a superseding plan).
+// must not go on claiming a pause (it would block a superseding plan). Until
+// the host has answered, such a pause stays "pausing" in the journal: were it
+// written to "resuming" and the host then not reached, the next run could no
+// longer tell it from a pause the host once confirmed, and would never be
+// allowed to write it off.
 func (e *execution) resumeRolloutMining(u UpgradePlan) error {
 	unconfirmed := e.r.Upgrade.MiningPhase == "pausing"
-	e.r.Upgrade.MiningPhase = "resuming"
+	if !unconfirmed {
+		e.r.Upgrade.MiningPhase = "resuming"
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	o, err := e.miningCall(ctx, e.miningRequest(u, "rollout-mining-resume"))
@@ -389,7 +395,12 @@ func (e *execution) resumeRolloutMining(u UpgradePlan) error {
 func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 	originalCtx := e.ctx
 	var stop func() error
-	owned := false
+	// owned: this run paused (or took up) the miner and renews its lease.
+	// adopted: an interrupted run's pause that this run has not taken up yet.
+	// Either is restored on the way out: a run that stops before it takes the
+	// pause up (the journaled batch could not be settled) must not leave the
+	// blocks held until the host's own watchdog ends the lease.
+	owned, adopted := false, false
 	cleanup := func() error {
 		var result error
 		if stop != nil {
@@ -397,8 +408,9 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 			stop = nil
 		}
 		e.ctx = originalCtx
-		if owned {
+		if owned || adopted {
 			result = errors.Join(result, e.resumeRolloutMining(u))
+			adopted = false
 			if !e.runner.miningPaused {
 				owned = false
 			}
@@ -427,6 +439,7 @@ func (e *execution) upgradeBatches(u UpgradePlan) (health Health, err error) {
 			}
 		}
 	}
+	adopted = miningHeld(e.r.Upgrade.MiningPhase)
 	begin := func(quiet bool) error {
 		// A pause an interrupted run journaled is already this operation's to
 		// restore. A new one becomes so when its intent is journaled: a failure
