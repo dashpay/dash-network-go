@@ -32,6 +32,8 @@ func TestCallNamesTheStageAndReasonOfAWorkerRefusal(t *testing.T) {
 		"mining-never-paused":  {"preflight", "mining-owner-or-drift"},
 		"core-image-drift":     {"core-status", "running-image-drift"},
 		"platform-image-drift": {"platform-status", "running-image-drift"},
+		"core-stopped":         {"core-status", "core-not-running"},
+		"platform-stopped":     {"platform-status", "platform-not-running"},
 	}
 	if len(printed) != len(want) {
 		t.Fatal("recorded refusals and expectations differ", len(printed), len(want))

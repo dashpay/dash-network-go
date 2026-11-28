@@ -37,7 +37,7 @@ UPGRADE = composed("dashnet_upgrade", "worker.py", "observer.py", "upgrade.py")
 MINING = composed("dashnet_mining", "worker.py", "observer.py", "mining.py")
 
 
-def printed(scope, q, busy=False, image=RUNNING, services=()):
+def printed(scope, q, busy=False, image=RUNNING, services=(), running=True):
     """Run the script's own main() on a host that has only Docker replaced."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -53,7 +53,7 @@ def printed(scope, q, busy=False, image=RUNNING, services=()):
                 pass
 
             def inspect_container(self, service):
-                return dict(Id="f" * 64, Image=RUNNING, RestartCount=0, State=dict(Running=True))
+                return dict(Id="f" * 64, Image=RUNNING, RestartCount=0, State=dict(Running=running))
 
             def docker(self, *args, **kwargs):
                 assert args[:2] == ("image", "inspect"), args
@@ -112,6 +112,11 @@ CASES = {
     "core-image-drift": lambda: printed(OBSERVATION, plain("core-status"), image=OTHER),
     "platform-image-drift": lambda: printed(
         OBSERVATION, plain("platform-status", node_request()), image=OTHER, services=["drive_abci"]),
+    # A node whose service is stopped: a fault of its own, unlike the two above.
+    # On a resume that tells a member that is down from one not yet reached.
+    "core-stopped": lambda: printed(OBSERVATION, plain("core-status"), running=False),
+    "platform-stopped": lambda: printed(
+        OBSERVATION, plain("platform-status", node_request()), services=["drive_abci"], running=False),
 }
 
 

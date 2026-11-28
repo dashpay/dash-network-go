@@ -2,8 +2,8 @@ package lifecycle
 
 import (
 	"errors"
+	"reflect"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -136,9 +136,15 @@ func TestNativeJournaledBatchIsNotWithdrawnFromADegradedFleet(t *testing.T) {
 		return nil
 	}
 	// Both journaled validators still serve. With three others behind, taking
-	// them now would leave seven of twelve.
-	if _, e := f.run(t, u); e == nil || !strings.Contains(e.Error(), "journaled batch not resumed") || applies != 0 {
-		t.Fatal(e, applies)
+	// them now would leave seven of twelve. Neither had been reached: both
+	// return to the queue, and the fleet's health gates a new batch as usual.
+	if _, e := f.briefly(u); e == nil || applies != 0 || len(f.store.record.Upgrade.PendingNodes) != 0 {
+		t.Fatal(e, applies, f.store.record.Upgrade.PendingNodes)
+	}
+	for _, name := range pending {
+		if !reflect.DeepEqual(f.store.record.Runtime.Images[name], u.From[name]) {
+			t.Fatal("journal still intends the new images for a node the rollout never reached:", name)
+		}
 	}
 	degraded = nil
 	result, e := f.run(t, u)
