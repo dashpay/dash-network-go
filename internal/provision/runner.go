@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 )
 
@@ -242,6 +243,12 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud EC2, sto
 	if err != nil {
 		return result, fmt.Errorf("claim operation: %w", err)
 	}
+	// A revision counts only once its write is stored: see package checkpoint.
+	var journal checkpoint.Sequence
+	write := func(ctx context.Context) error {
+		r.UpdatedAt = time.Now().UTC()
+		return journal.Save(&r.Revision, func() error { return store.Save(ctx, r, owner) })
+	}
 	// Release only after this runner has stopped issuing AWS requests. A hard kill
 	// intentionally leaves the non-expiring claim for explicit operator recovery.
 	defer func() {
@@ -253,9 +260,7 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud EC2, sto
 			if len(r.LastError) > 4096 {
 				r.LastError = r.LastError[:4096]
 			}
-			r.UpdatedAt = time.Now().UTC()
-			r.Revision++
-			if saveErr := store.Save(cleanup, r, owner); saveErr != nil {
+			if saveErr := write(cleanup); saveErr != nil {
 				err = errors.Join(err, fmt.Errorf("save interruption: %w", saveErr))
 			}
 		}
@@ -279,7 +284,7 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud EC2, sto
 	r.CLIVersion = version
 	r.Phase = "provisioning"
 	r.LastError = ""
-	save := func() error { r.UpdatedAt = time.Now().UTC(); r.Revision++; return store.Save(ctx, r, owner) }
+	save := func() error { return write(ctx) }
 	if err = save(); err != nil {
 		return
 	}

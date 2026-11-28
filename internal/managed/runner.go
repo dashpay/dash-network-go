@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 	"github.com/dashpay/dash-network-go/internal/node"
 )
@@ -217,15 +218,19 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 		return
 	}
 	mutated := false
-	save := func() error { record.Revision++; return r.Store.Save(ctx, f, record, r.Owner) }
+	// A revision counts only once its write is stored: see package checkpoint.
+	var journal checkpoint.Sequence
+	write := func(ctx context.Context) error {
+		return journal.Save(&record.Revision, func() error { return r.Store.Save(ctx, f, record, r.Owner) })
+	}
+	save := func() error { return write(ctx) }
 	defer func() {
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err != nil && mutated {
 			record.Phase = "interrupted"
 			record.LastError = node.SafeError(err)
-			record.Revision++
-			if e := r.Store.Save(c, f, record, r.Owner); e != nil {
+			if e := write(c); e != nil {
 				err = errors.Join(err, e)
 			}
 		}

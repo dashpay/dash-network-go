@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 )
 
@@ -108,15 +109,19 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 	if err != nil {
 		return result, err
 	}
+	// A revision counts only once its write is stored: see package checkpoint.
+	var journal checkpoint.Sequence
+	write := func(ctx context.Context) error {
+		r.UpdatedAt = time.Now().UTC()
+		return journal.Save(&r.Revision, func() error { return store.Save(ctx, r, owner) })
+	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err != nil && r.ValidateAddressCleanup(p) == nil && r.Phase != "addresses-released" {
 			r.Phase = "interrupted"
 			r.LastError = err.Error()
-			r.UpdatedAt = time.Now().UTC()
-			r.Revision++
-			if e := store.Save(cleanup, r, owner); e != nil {
+			if e := write(cleanup); e != nil {
 				err = errors.Join(err, e)
 			}
 		}
@@ -132,7 +137,7 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 		return
 	}
 	r.LastRunner = owner
-	save := func() error { r.Revision++; r.UpdatedAt = time.Now().UTC(); return store.Save(ctx, r, owner) }
+	save := func() error { return write(ctx) }
 	ids := []string{}
 	for _, t := range p.Targets {
 		n := r.Nodes[t.Name]

@@ -361,6 +361,10 @@ func TestCompletedHostWithLostCheckpointIsNotReapplied(t *testing.T) {
 	if _, err := run(t, p, c, s, f); err == nil || f.applies < 1 {
 		t.Fatal("expected post-apply journal failure", err)
 	}
+	// The refused write must not cost the interruption record.
+	if s.record.Bootstrap.Phase != "interrupted" || !strings.Contains(s.record.LastError, "journal unavailable") {
+		t.Fatalf("interruption lost: phase %q, error %q", s.record.Bootstrap.Phase, s.record.LastError)
+	}
 	s.failSave = nil
 	if _, err := run(t, p, c, s, f); err != nil || f.applies != len(p.Targets) {
 		t.Fatal("checkpoint loss caused a duplicate or missing apply", f.applies, err)

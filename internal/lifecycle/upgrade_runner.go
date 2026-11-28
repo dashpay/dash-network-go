@@ -384,9 +384,7 @@ func (r Runner) Upgrade(ctx context.Context, u UpgradePlan) (result provision.Re
 		if err != nil && changed {
 			e.r.Upgrade.Phase = "interrupted"
 			e.r.LastError = node.SafeError(err)
-			e.r.UpdatedAt = time.Now().UTC()
-			e.r.Revision++
-			if saveErr := r.Store.Save(cleanup, e.r, r.Owner); saveErr != nil {
+			if saveErr := e.write(cleanup); saveErr != nil {
 				err = errors.Join(err, fmt.Errorf("save upgrade interruption: %w", saveErr))
 			}
 		}

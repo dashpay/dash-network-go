@@ -19,7 +19,8 @@ type memoryStore struct {
 	mu       sync.Mutex
 	record   Record
 	owner    string
-	failSave func(Record) error
+	failSave func(Record) error // refuses the write: nothing is stored
+	lostAck  func(Record) error // stores the write and still answers with an error
 }
 
 func copyRecord(r Record) Record {
@@ -58,6 +59,9 @@ func (s *memoryStore) Save(_ context.Context, r Record, o string) error {
 		}
 	}
 	s.record = copyRecord(r)
+	if s.lostAck != nil {
+		return s.lostAck(r)
+	}
 	return nil
 }
 func (s *memoryStore) Release(_ context.Context, _ Plan, o string) error {

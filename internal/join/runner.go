@@ -8,6 +8,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/dashpay/dash-network-go/internal/bootstrap"
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 	"github.com/dashpay/dash-network-go/internal/node"
 	"github.com/dashpay/dash-network-go/internal/provision"
@@ -72,15 +73,19 @@ func (r Runner) Execute(ctx context.Context, p Plan) (result provision.Record, e
 		return result, err
 	}
 	changed := false
+	// A revision counts only once its write is stored: see package checkpoint.
+	var journal checkpoint.Sequence
+	write := func(ctx context.Context) error {
+		rec.UpdatedAt = time.Now().UTC()
+		return journal.Save(&rec.Revision, func() error { return r.Store.Save(ctx, rec, r.Owner) })
+	}
 	defer func() {
 		c, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err != nil && changed {
 			rec.Join.Phase = "interrupted"
 			rec.LastError = node.SafeError(err)
-			rec.UpdatedAt = time.Now().UTC()
-			rec.Revision++
-			err = errors.Join(err, r.Store.Save(c, rec, r.Owner))
+			err = errors.Join(err, write(c))
 		}
 		err = errors.Join(err, r.Store.Release(c, p.Bootstrap.Compute, r.Owner))
 		result = rec
@@ -101,7 +106,7 @@ func (r Runner) Execute(ctx context.Context, p Plan) (result provision.Record, e
 	for _, t := range p.Targets {
 		rec.Join.Nodes[t.Name] = provision.JoinNode{Phase: "pending"}
 	}
-	save := func() error { rec.UpdatedAt = time.Now().UTC(); rec.Revision++; return r.Store.Save(ctx, rec, r.Owner) }
+	save := func() error { return write(ctx) }
 	if err = save(); err != nil {
 		return
 	}

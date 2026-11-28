@@ -11,6 +11,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/dashpay/dash-network-go/internal/bootstrap"
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 	"github.com/dashpay/dash-network-go/internal/node"
 	"github.com/dashpay/dash-network-go/internal/provision"
@@ -44,6 +45,8 @@ type execution struct {
 	p      Plan
 	r      provision.Record
 	ctx    context.Context
+	// journal counts a revision only once its write is stored.
+	journal checkpoint.Sequence
 }
 
 func (p Plan) Request(t node.Target, action string) node.Request {
@@ -66,10 +69,10 @@ func (e *execution) report(s string) {
 		e.runner.Progress(s)
 	}
 }
-func (e *execution) save() error {
+func (e *execution) save() error { return e.write(e.ctx) }
+func (e *execution) write(ctx context.Context) error {
 	e.r.UpdatedAt = time.Now().UTC()
-	e.r.Revision++
-	return e.runner.Store.Save(e.ctx, e.r, e.runner.Owner)
+	return e.journal.Save(&e.r.Revision, func() error { return e.runner.Store.Save(ctx, e.r, e.runner.Owner) })
 }
 func (e *execution) stage(name string) error {
 	e.r.Deployment.Stage = name
@@ -157,9 +160,7 @@ func (r Runner) Execute(ctx context.Context, p Plan, stop bool) (result provisio
 		if err != nil && changed {
 			e.r.Deployment.Phase = "interrupted"
 			e.r.LastError = node.SafeError(err)
-			e.r.UpdatedAt = time.Now().UTC()
-			e.r.Revision++
-			if saveErr := r.Store.Save(cleanup, e.r, r.Owner); saveErr != nil {
+			if saveErr := e.write(cleanup); saveErr != nil {
 				err = errors.Join(err, fmt.Errorf("save interruption: %w", saveErr))
 			}
 		}
@@ -314,6 +315,7 @@ func (e *execution) each(targets []node.Target, action string, prepare func(*nod
 		close(results)
 	}()
 	var failures []error
+	unsaved := false
 	for result := range results {
 		err := result.err
 		if err == nil && accept != nil {
@@ -328,8 +330,14 @@ func (e *execution) each(targets []node.Target, action string, prepare func(*nod
 		}
 		n.ObservedAt = time.Now().UTC()
 		e.r.Deployment.Nodes[result.t.Name] = n
+		// After a failed checkpoint the remaining results are only collected:
+		// the interruption write stores them all at once.
+		if unsaved {
+			continue
+		}
 		if saveErr := e.save(); saveErr != nil {
 			cancel()
+			unsaved = true
 			failures = append(failures, saveErr)
 		}
 	}
