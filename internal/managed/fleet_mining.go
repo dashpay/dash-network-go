@@ -90,6 +90,7 @@ func (l *fleetLease) keep(ctx context.Context, interval time.Duration) (context.
 	run, cancel := context.WithCancelCause(ctx)
 	done, stopped := make(chan struct{}), make(chan struct{})
 	var once sync.Once
+	var result error
 	go func() {
 		defer close(stopped)
 		ticker := time.NewTicker(interval)
@@ -101,6 +102,13 @@ func (l *fleetLease) keep(ctx context.Context, interval time.Duration) (context.
 			case <-run.Done():
 				return
 			case <-ticker.C:
+				// Both channels can be ready; stop must not wait on a renewal
+				// that starts after it asked for shutdown.
+				select {
+				case <-done:
+					return
+				default:
+				}
 				_, _, err := l.check(run, true)
 				if err != nil {
 					cancel(fmt.Errorf("fleet mining renewal: %w", err))
@@ -109,12 +117,17 @@ func (l *fleetLease) keep(ctx context.Context, interval time.Duration) (context.
 			}
 		}
 	}()
+	// The first call's answer is the lease's: a second call (a deferred one,
+	// after a stop that reported a lost renewal) must not turn the
+	// cancellation the first one made into another failure, or into none.
 	return run, func() error {
-		once.Do(func() { close(done) })
-		<-stopped
-		err := context.Cause(run)
-		cancel(context.Canceled)
-		return err
+		once.Do(func() {
+			close(done)
+			<-stopped
+			result = context.Cause(run)
+			cancel(context.Canceled)
+		})
+		return result
 	}
 }
 

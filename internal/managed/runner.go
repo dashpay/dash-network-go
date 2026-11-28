@@ -342,11 +342,14 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 		}
 		// Resume only the journaled target; it may be between stop/remove/create.
 		freshWithdrawal := record.Current == ""
-		if p.Migration != nil && record.Current == t.Name {
-			// The epoch/DKG gate can refuse before stopping anything. A pending
-			// journal name alone is not permission to skip a fresh quorum gate.
+		if record.Current == t.Name {
+			// The host can refuse before stopping anything (a busy lock, a
+			// changed baseline, the epoch/DKG gate), and a request can be lost
+			// on the way. A pending journal name alone is not permission to
+			// skip a fresh quorum gate: a target that is healthy and does not
+			// yet run its pinned images would be withdrawn by this resume.
 			o, e := r.Remote.Call(ctx, request(f, t, "observe"))
-			if e == nil && o.Healthy(t) == nil {
+			if e == nil && o.Healthy(t) == nil && (p.Migration != nil || !onPins(o, p.Images[t.Name])) {
 				freshWithdrawal = true
 			}
 		}

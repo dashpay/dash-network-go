@@ -202,15 +202,34 @@ A managed rollout that selects only ordinary masternodes observes no validator
 at all, in its batch gates or in its final gate, so it says nothing about
 Platform agreement or advancement. Check Platform separately when that matters.
 
-Resuming a journaled batch reconciles it as written when any member is down or
-mid-replacement. When every member still serves on its previous images, the
-resume would withdraw them now, so the batch must again leave >2/3 voting power
-in the fleet as it is observed at that moment; otherwise the run stops with
-`journaled batch not resumed` and nothing is withdrawn.
+Resuming a journaled batch takes each member for what it is at that moment.
+The journal records intent only, and the fleet may have degraded since the
+batch was admitted:
+
+- A member that is down, or that already runs its new images, is reconciled as
+  journaled. Finishing it takes no voting power from the fleet.
+- A member no replacement reached (it serves on its previous images, with the
+  very processes the operation's baseline recorded) leaves the batch. It is
+  withdrawn later, in a new batch admitted against the fleet as it then is.
+- A member that cannot be observed, or that serves in some state between the
+  two, may be serving. It is reconciled only if every quorum keeps >2/3 voting
+  power without it. Otherwise the members that are down are finished first and
+  the run stops with `journaled batch not resumed`, the batch still journaled.
+
+The same holds for the one-at-a-time managed path: a journaled target that is
+healthy and does not yet run its pinned images passes the withdrawal gate again
+before it is replaced.
 
 Pausing mining is optional, except for a native Core rollout: there every
 batch other than the mining host's is replaced with blocks held, with or
 without `--pause-mining`, so plan for the interruption in block production.
+A native Core batch is withdrawn in the quiet part of the DKG cycle; a resumed
+one waits for that window again while a member's Core is still to be replaced.
+A managed rollout stops its miners for the first batch that is admitted, so a
+batch that is refused stops nobody's blocks. A pause the journal holds from an
+interrupted run is adopted while it lasts (a native one is renewed first). Once
+the hosts' recovery timers have restored mining, a managed resume says so and
+stops; run the same plan again and it pauses anew.
 The controller resumes mining on completion, error or cancellation. That
 resume is a request that can itself fail; the host's recovery timer is the
 fallback, and after a failed cleanup the mining state should be checked.

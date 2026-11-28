@@ -86,48 +86,102 @@ func canWithdrawBatch(s Snapshot, p Plan, targets []Target) error {
 	return nil
 }
 
-// resumeAdmission protects a journaled batch that was never withdrawn. The
-// journal records intent only: a member still healthy on its previous images
-// would be taken down by the resume, in a fleet that may have degraded since
-// the batch was admitted. A member that is down or mid-replacement always
-// takes precedence, and the batch is then reconciled exactly as journaled.
-func (r Runner) resumeAdmission(ctx context.Context, p Plan, targets []Target) error {
-	var fresh []Target
-	for _, t := range targets {
-		o, err := r.Remote.Call(ctx, request(p.Snapshot.Fleet, t, "observe"))
-		if err != nil || o.Healthy(t) != nil {
-			return nil
+// onPins reports a target that runs every image its plan pins. By digest, as
+// verify compares: Docker may list the same image under another spelling of
+// its repository.
+func onPins(o Observation, pins map[string]string) bool {
+	for component, pin := range pins {
+		_, want, _ := strings.Cut(pin, "@")
+		if !slices.ContainsFunc(o.Components[component].Digests, func(d string) bool {
+			_, got, ok := strings.Cut(d, "@")
+			return ok && got == want
+		}) {
+			return false
 		}
-		for component, pin := range p.Images[t.Name] {
-			// By digest, as verify does: Docker may list the same image under
-			// another spelling of its repository.
-			_, want, _ := strings.Cut(pin, "@")
-			if !slices.ContainsFunc(o.Components[component].Digests, func(d string) bool {
-				_, got, ok := strings.Cut(d, "@")
-				return ok && got == want
-			}) {
-				fresh = append(fresh, t)
-				break
+	}
+	return true
+}
+
+// unreached reports a healthy target that still runs, for everything its plan
+// pins, the very containers the plan's snapshot saw: no replacement began.
+func unreached(base, o Observation, t Target, pins map[string]string) bool {
+	if o.Healthy(t) != nil || onPins(o, pins) {
+		return false
+	}
+	for component := range pins {
+		if was, now := base.Components[component], o.Components[component]; was.ID != now.ID || was.ImageID != now.ImageID {
+			return false
+		}
+	}
+	return true
+}
+
+// journaledBatch settles what a resume does with the batch the journal says
+// was being replaced. The journal records intent only, and the fleet may have
+// degraded since that batch was admitted, so each member is taken for what it
+// is now:
+//
+//   - A member that is unhealthy, that its own host refuses to describe, or
+//     that already runs its pinned images is reconciled as journaled.
+//     Finishing it withdraws nothing.
+//   - A member no replacement reached (healthy, on the containers the plan's
+//     snapshot saw) leaves the batch. It is withdrawn later, in a batch
+//     admitted against the fleet as it then is.
+//   - A member that could not be reached, or that is healthy part-way through
+//     its replacement, may be serving. It is reconciled only if every quorum
+//     keeps more than two thirds without it. Otherwise it stays journaled:
+//     the members above are reconciled first, then the run stops (hold).
+func (r Runner) journaledBatch(ctx context.Context, p Plan, record *Record, save func() error) (targets []Target, hold, err error) {
+	f := p.Snapshot.Fleet
+	var returned, names []string
+	var doubtful []Target
+	for _, t := range f.Targets {
+		if !slices.Contains(record.PendingTargets, t.Name) {
+			continue
+		}
+		o, e := r.Remote.Call(ctx, request(f, t, "observe"))
+		var refused *workerError
+		switch {
+		case errors.As(e, &refused), e == nil && (o.Healthy(t) != nil || onPins(o, p.Images[t.Name])):
+		case e == nil && unreached(p.Snapshot.Nodes[t.Name], o, t, p.Images[t.Name]):
+			returned = append(returned, t.Name)
+		default:
+			doubtful, names = append(doubtful, t), append(names, t.Name)
+		}
+	}
+	if len(returned) > 0 {
+		record.PendingTargets = slices.DeleteFunc(slices.Clone(record.PendingTargets), func(name string) bool { return slices.Contains(returned, name) })
+		if len(record.PendingTargets) == 0 {
+			record.PendingTargets = nil
+		}
+		if err = save(); err != nil {
+			return
+		}
+		for _, name := range returned {
+			r.report("managed target " + name + " was journaled but never reached; it returns to the queue")
+		}
+	}
+	if len(doubtful) > 0 {
+		if err = VerifyCloud(ctx, f, r.Identity, r.Cloud); err != nil {
+			return
+		}
+		r.batchTargets = names
+		var h Health
+		if h, err = r.withdrawalHealth(ctx, p); err != nil {
+			return
+		}
+		if x := canWithdrawBatch(h.Snapshot, p, doubtful); x != nil {
+			hold = fmt.Errorf("journaled batch not resumed: %s may still be serving, and the fleet cannot spare it: %w", strings.Join(names, ", "), x)
+		}
+	}
+	for _, name := range record.PendingTargets {
+		for _, t := range f.Targets {
+			if t.Name == name && (hold == nil || !slices.Contains(names, name)) {
+				targets = append(targets, t)
 			}
 		}
 	}
-	if len(fresh) == 0 {
-		return nil
-	}
-	if err := VerifyCloud(ctx, p.Snapshot.Fleet, r.Identity, r.Cloud); err != nil {
-		return err
-	}
-	h, err := r.withdrawalHealth(ctx, p)
-	if err != nil {
-		return err
-	}
-	if !r.rolloutHealthy(h, p) {
-		return errors.New("journaled batch not resumed: fleet unhealthy before batch withdrawal")
-	}
-	if err = canWithdrawBatch(h.Snapshot, p, fresh); err != nil {
-		return fmt.Errorf("journaled batch not resumed: %w", err)
-	}
-	return nil
+	return
 }
 
 // Pending intent is persisted for the ENTIRE batch before any SSH apply. The
@@ -155,41 +209,64 @@ func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save
 	for _, t := range p.Snapshot.Fleet.Targets {
 		pending = pending || !record.Completed[t.Name]
 	}
-	if p.Rollout.PauseMining && pending {
+	// The miners stop once, for the first batch that is admitted: a batch that
+	// is refused stops nobody's blocks.
+	pause := func() error {
+		if !p.Rollout.PauseMining || lease != nil {
+			return nil
+		}
+		if record.MiningPhase == "paused" {
+			// The interrupted run's pause is adopted only while it still holds.
+			// Once a host's watchdog has restored mining, blocks came while
+			// batch members were down: say so, and let the next run pause anew.
+			for _, t := range miningTargets(p) {
+				o, e := r.miningCall(ctx, p, t, "mining_status")
+				if e != nil {
+					return e
+				}
+				if o.Mining == nil || !o.Mining.Paused || o.Mining.ExpiresAt <= time.Now().Unix() {
+					return errors.New("mining pause expired while the rollout was interrupted; mining is restored: run the same plan again")
+				}
+			}
+		}
 		owned = true
 		record.MiningPhase = "pausing"
-		if err = save(); err != nil {
-			return
+		if e := save(); e != nil {
+			return e
 		}
 		for _, t := range miningTargets(p) {
-			if _, err = r.miningCall(ctx, p, t, "mining_pause"); err != nil {
-				return
+			if _, e := r.miningCall(ctx, p, t, "mining_pause"); e != nil {
+				return e
 			}
 		}
 		lease = &fleetLease{r: r, p: p}
-		if _, _, err = lease.check(ctx, false); err != nil {
-			return
+		if _, _, e := lease.check(ctx, false); e != nil {
+			return e
 		}
 		ctx, stop = lease.keep(ctx, time.Minute)
 		r.fleetPaused = true
 		record.MiningPhase = "paused"
-		if err = save(); err != nil {
-			return
+		if e := save(); e != nil {
+			return e
 		}
 		r.report("owned mining paused for the upgrade")
+		return nil
 	}
 	for {
 		var targets []Target
+		var hold error
 		if len(record.PendingTargets) > 0 {
-			for _, name := range record.PendingTargets {
-				for _, t := range p.Snapshot.Fleet.Targets {
-					if t.Name == name {
-						targets = append(targets, t)
-					}
-				}
+			if targets, hold, err = r.journaledBatch(ctx, p, record, save); err != nil {
+				return
 			}
-			r.batchTargets = slices.Clone(record.PendingTargets)
-			if err = r.resumeAdmission(ctx, p, targets); err != nil {
+			if len(targets) == 0 {
+				if err = hold; err != nil {
+					return
+				}
+				// No replacement had reached the batch: schedule anew.
+				continue
+			}
+			if err = pause(); err != nil {
 				return
 			}
 		} else {
@@ -227,6 +304,9 @@ func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save
 					return
 				}
 				targets = targets[:len(targets)-1]
+			}
+			if err = pause(); err != nil {
+				return
 			}
 			record.PendingTargets = nil
 			for _, t := range targets {
@@ -276,7 +356,9 @@ func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save
 				if e == nil {
 					e = worker.awaitReady(ctx, p.Snapshot.Fleet, t)
 				}
-				if e == nil && checkpoint > 0 {
+				// A target without Core (a seed running Tenderdash alone) holds
+				// no Core tip to compare.
+				if e == nil && checkpoint > 0 && t.Containers["core"] != "" {
 					check := request(p.Snapshot.Fleet, t, "observe")
 					check.CoreCheckpointHeight = checkpoint
 					o, ce := r.Remote.Call(ctx, check)
@@ -301,6 +383,11 @@ func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save
 		}
 		wg.Wait()
 		if err != nil {
+			return
+		}
+		// The members shown to be down are back. One that may still be serving
+		// stays journaled, and the batch with it: the run stops for that member.
+		if err = hold; err != nil {
 			return
 		}
 		if lease != nil {
@@ -328,10 +415,13 @@ func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save
 	}
 	if owned || (p.Rollout.PauseMining && !pending) {
 		if stop != nil {
-			if err = stop(); err != nil {
+			// Stopped here, whatever it reports: the deferred stop must not
+			// report the same lost renewal a second time.
+			stopped := stop
+			stop = nil
+			if err = stopped(); err != nil {
 				return
 			}
-			stop = nil
 			ctx = operationCtx
 		}
 		record.MiningPhase = "resuming"

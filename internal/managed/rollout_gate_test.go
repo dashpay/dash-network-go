@@ -16,12 +16,18 @@ func TestRolloutJournaledBatchIsNotWithdrawnFromADegradedFleet(t *testing.T) {
 	if err := p.WithRollout(rollout.Options{Concurrency: 2}); err != nil {
 		t.Fatal(err)
 	}
-	b.failure = "apply" // lost before the host: both members keep serving
+	b.failure = "apply" // one apply is lost before its host: that member keeps serving
 	ctx, c := deadline()
 	defer c()
 	record, err := r.Execute(ctx, p)
 	if err == nil || len(record.PendingTargets) != 2 {
 		t.Fatal("batch not journaled", err, record.PendingTargets)
+	}
+	var spared string
+	for _, name := range record.PendingTargets {
+		if !onPins(b.base.nodes[name], p.Images[name]) {
+			spared = name
+		}
 	}
 	var degraded []string
 	for _, target := range p.Snapshot.Fleet.Targets {
@@ -39,15 +45,19 @@ func TestRolloutJournaledBatchIsNotWithdrawnFromADegradedFleet(t *testing.T) {
 	}
 	applies := func() (n int) {
 		for _, q := range b.calls {
-			if q.Action == "apply" {
+			if q.Action == "apply" && q.Target.Name == spared {
 				n++
 			}
 		}
 		return
 	}
+	// No replacement reached that member, and the fleet around it has lost
+	// its quorum: it leaves the journaled batch and is not withdrawn. The
+	// member that was replaced is reconciled, which withdraws nothing.
 	before := applies()
-	if _, err = r.Execute(ctx, p); err == nil || !strings.Contains(err.Error(), "journaled batch not resumed") || applies() != before {
-		t.Fatal(err, applies()-before)
+	record, err = r.Execute(ctx, p)
+	if spared == "" || err == nil || applies() != before || slices.Contains(record.PendingTargets, spared) || record.Completed[spared] {
+		t.Fatal(spared, err, applies()-before, record.PendingTargets)
 	}
 	degraded = nil
 	record, err = r.Execute(ctx, p)

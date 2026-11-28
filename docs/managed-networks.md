@@ -201,6 +201,14 @@ create and start resumes the same plan/target. Existing companions and native
 Core/Tor state are rechecked even if a selected container is temporarily absent.
 New operations cannot replace an unfinished operation in either journal.
 
+A journaled name is intent, not proof that the host was reached: the host can
+refuse before it stops anything, and a request can be lost on the way. So a
+resume first asks the journaled target how it is. One that is healthy and does
+not yet run its pinned images passes the withdrawal gate again, against the
+fleet as it now is, before it is replaced; one that is down or part-way is
+finished without that gate. Batches follow the same rule per member (see
+[Reviewed rollout controls](upgrades.md#reviewed-rollout-controls)).
+
 Only observed healthy, owned validators count toward the remaining **greater than
 two-thirds** Platform voting-power gate. Unknown external testnet participants
 are not presumed healthy to justify withdrawing our nodes. If the managed subset
