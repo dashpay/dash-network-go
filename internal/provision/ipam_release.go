@@ -160,13 +160,15 @@ func terminatedOriginal(p Plan, t Target, i types.Instance) error {
 	return nil
 }
 
-// launchOutcome resolves a launch intent that has no journaled instance: the
-// request may have started one whose answer was lost. Every launch tags its
-// instance atomically, so the target is asked for by those tags. It returns the
-// terminated original, held to what a journaled one must prove, or "" when
-// nothing was started; any other instance is refused. Nothing visible means
-// nothing was started only once the attempt is old enough to have been listed
-// (StaleLaunchAfter).
+// launchOutcome resolves a target that has no journaled instance: one with a
+// launch intent, whose request may have started an instance and lost the
+// answer, and one the journal calls pending, which is not taken at its word.
+// Every launch tags its instance atomically, so the target is asked for by
+// those tags. It returns the terminated original, held to what a journaled one
+// must prove, or "" when nothing was started; any other instance is refused.
+// For a launch intent, nothing visible means nothing was started only once the
+// attempt is old enough to have been listed (StaleLaunchAfter); a pending
+// target records no attempt, so nothing visible is nothing.
 func launchOutcome(ctx context.Context, cloud EC2, p Plan, t Target, n NodeProgress, retired *Predecessor) (string, error) {
 	out, err := cloud.DescribeInstances(ctx, &ec2.DescribeInstancesInput{Filters: []types.Filter{
 		{Name: aws.String("tag:" + p.Network.AWS.NetworkTagKey), Values: []string{p.Network.Metadata.Name}},
@@ -266,20 +268,29 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 	unlaunched, resolved := map[string]bool{}, false
 	for _, t := range p.Targets {
 		n := r.Nodes[t.Name]
-		if n.Phase == "launching" {
+		if n.Phase == "launching" || n.Phase == "pending" {
 			// An interrupted launch is resolved here, in the journal, to the
 			// instance it started or to none: provisioning cannot resume once
-			// the fleet is being deleted.
+			// the fleet is being deleted. A target the journal calls pending is
+			// asked for in the same way, not taken at its word: nothing is
+			// retired beside an instance that carries this target's tags.
 			var id string
 			if id, err = launchOutcome(ctx, cloud, p, t, n, r.Predecessor); err != nil {
 				return result, err
 			}
-			if id == "" {
-				n = NodeProgress{Phase: "pending", EC2State: "unknown"}
-			} else {
+			switch {
+			case id != "":
 				n.InstanceID, n.Phase, n.EC2State, n.ObservedAt = id, "present", string(types.InstanceStateNameTerminated), time.Now().UTC()
+				if n.AttemptedAt.IsZero() {
+					// The journal of a pending target holds no attempt, and a
+					// present one must: the moment it was found stands in.
+					n.AttemptedAt = n.ObservedAt
+				}
+				r.Nodes[t.Name], resolved = n, true
+			case n.Phase == "launching":
+				n = NodeProgress{Phase: "pending", EC2State: "unknown"}
+				r.Nodes[t.Name], resolved = n, true
 			}
-			r.Nodes[t.Name], resolved = n, true
 		}
 		switch {
 		case n.Phase == "present" && n.InstanceID != "":

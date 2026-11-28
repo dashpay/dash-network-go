@@ -171,6 +171,12 @@ func (r Runner) journaledBatch(ctx context.Context, p Plan, record *Record, save
 		if h, err = r.withdrawalHealth(ctx, p); err != nil {
 			return
 		}
+		// The quorum count below reads each validator's own health. Two blocks
+		// at one height are a fact about the fleet that no single validator
+		// reports: nothing that may be serving is withdrawn under a fork.
+		if fork := disagreement(h); fork != "" {
+			return nil, nil, errors.New("journaled batch not resumed: " + fork)
+		}
 		if x := canWithdrawBatch(h.Snapshot, p, doubtful); x != nil {
 			hold = fmt.Errorf("journaled batch not resumed: %s may still be serving, and the fleet cannot spare it: %w", strings.Join(names, ", "), x)
 		}
@@ -190,7 +196,9 @@ func (r Runner) journaledBatch(ctx context.Context, p Plan, record *Record, save
 // target, and resume reconciles that exact batch before admitting another.
 func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save func() error) (err error) {
 	operationCtx := ctx
-	owned := record.MiningPhase == "pausing" || record.MiningPhase == "paused"
+	// A journaled pause is this operation's to restore on any exit, also one
+	// whose restoring was begun and not finished: a miner may still be held.
+	owned := record.MiningPhase == "pausing" || record.MiningPhase == "paused" || record.MiningPhase == "resuming"
 	var lease *fleetLease
 	var stop func() error
 	defer func() {
@@ -230,11 +238,30 @@ func (r Runner) executeRollout(ctx context.Context, p Plan, record *Record, save
 				}
 			}
 		}
-		owned = true
-		record.MiningPhase = "pausing"
-		if e := save(); e != nil {
-			return e
+		if record.MiningPhase == "resuming" {
+			// An interrupted run began restoring mining and did not finish: some
+			// miners run, some may not. Finish that first. The pause below is
+			// then a new one, as after any run that restored mining. Either
+			// way nothing is left for the way out to restore a second time: a
+			// resume that failed here stays "resuming" for the next run.
+			owned = false
+			if e := r.resumeMining(p); e != nil {
+				return e
+			}
+			record.MiningPhase = "resumed"
 		}
+		// A pause the hosts confirmed stays "paused" in the journal while it
+		// is adopted: written back to "pausing", a run that died here would
+		// let the next one pause anew without the check above. A new pause is
+		// this operation's to restore once its intent is journaled, not before.
+		if previous := record.MiningPhase; previous != "paused" {
+			record.MiningPhase = "pausing"
+			if e := save(); e != nil {
+				record.MiningPhase = previous
+				return e
+			}
+		}
+		owned = true
 		for _, t := range miningTargets(p) {
 			if _, e := r.miningCall(ctx, p, t, "mining_pause"); e != nil {
 				return e

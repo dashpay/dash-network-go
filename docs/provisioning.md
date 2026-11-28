@@ -118,13 +118,17 @@ has no visible instance, resume **does not blindly submit another launch**. Retr
 reconciliation after EC2 propagation. The current runner also waits through
 post-launch visibility lag up to its command deadline.
 
-What happens to a launch intent depends on what EC2 answered:
+What happens to a launch intent depends on what EC2 answered. Each launch
+request is sent once, with the SDK's own retries off, so an answer is the answer
+to that request and not to a silent repeat of one that may already have
+launched. A throttled request is the one exception: EC2 turned that very request
+away, so it is sent again, up to three times.
 
 - **EC2 refused the request** (a client error such as a vCPU limit, a missing
   permission or a bad parameter, or no capacity): nothing was launched. The
   intent is withdrawn at once, the error says "rejected, nothing launched", and
   the target is `pending` again. Fix the cause and rerun the same plan.
-- **No answer, a throttle, a server fault, or `IdempotentParameterMismatch`**
+- **No answer, a request timeout, a throttle that lasted, a server fault, or `IdempotentParameterMismatch`**
   (an earlier request under the same token succeeded): the outcome is unknown and
   the target stays
   `launching`. A resume within 15 minutes of the attempt refuses to continue,

@@ -215,6 +215,8 @@ batch was admitted:
   two, may be serving. It is reconciled only if every quorum keeps >2/3 voting
   power without it. Otherwise the members that are down are finished first and
   the run stops with `journaled batch not resumed`, the batch still journaled.
+  On a managed network it is not reconciled either while the validators that
+  answer hold two different blocks at one height: the run stops at once.
 
 The same holds for the one-at-a-time managed path: a journaled target that is
 healthy and does not yet run its pinned images passes the withdrawal gate again
@@ -229,7 +231,10 @@ A managed rollout stops its miners for the first batch that is admitted, so a
 batch that is refused stops nobody's blocks. A pause the journal holds from an
 interrupted run is adopted while it lasts (a native one is renewed first). Once
 the hosts' recovery timers have restored mining, a managed resume says so and
-stops; run the same plan again and it pauses anew.
+stops; run the same plan again and it pauses anew. A run that stops before it
+takes such a pause up (its journaled batch could not be settled) restores mining
+on its way out, and a managed run that finds the previous run's restoring half
+done finishes it before it pauses again.
 The controller resumes mining on completion, error or cancellation. That
 resume is a request that can itself fail; the host's recovery timer is the
 fallback, and after a failed cleanup the mining state should be checked.

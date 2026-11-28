@@ -60,6 +60,7 @@ func TestFailedLaunchIntentRecordsNoAttempt(t *testing.T) {
 }
 
 func TestRejectedLaunchClearsIntentAndResumes(t *testing.T) {
+	quickThrottle(t)
 	for name, rejection := range map[string]error{
 		"limit":        &smithy.GenericAPIError{Code: "VcpuLimitExceeded", Message: "quota"},
 		"capacity":     &smithy.GenericAPIError{Code: "InsufficientInstanceCapacity", Message: "no capacity"},
@@ -343,8 +344,10 @@ func TestRefusedClassification(t *testing.T) {
 			t.Fatal("definite refusal treated as unknown", err)
 		}
 	}
-	// An earlier request under the token succeeded: an instance may exist.
-	for _, err := range []error{status(500, "InternalError"), status(503, "Unavailable"), status(400, "IdempotentParameterMismatch"), status(400, "Throttling"), &smithy.GenericAPIError{Code: "RequestLimitExceeded"}, errors.New("timeout"), context.DeadlineExceeded, nil} {
+	// An earlier request under the token succeeded: an instance may exist. A
+	// request the server timed out on, or turned away for its rate, is a
+	// client error by its status and still says nothing about the outcome.
+	for _, err := range []error{status(500, "InternalError"), status(503, "Unavailable"), status(400, "IdempotentParameterMismatch"), status(400, "Throttling"), &smithy.GenericAPIError{Code: "RequestLimitExceeded"}, status(408, "RequestTimeout"), status(408, "SomeLaterTimeout"), status(429, "TooManyRequestsException"), status(429, "SomeLaterThrottle"), errors.New("timeout"), context.DeadlineExceeded, nil} {
 		if refused(err) {
 			t.Fatal("unknown outcome treated as a refusal", err)
 		}

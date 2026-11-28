@@ -14,6 +14,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 )
 
+const launchAttempts = 3
+
+var launchThrottleWait = 2 * time.Second
+
 func launch(ctx context.Context, p Plan, t Target, c EC2) (string, error) {
 	cfg := p.Network.AWS.Provision
 	tags := []types.Tag{}
@@ -21,14 +25,34 @@ func launch(ctx context.Context, p Plan, t Target, c EC2) (string, error) {
 		tags = append(tags, types.Tag{Key: aws.String(k), Value: aws.String(v)})
 	}
 	sort.Slice(tags, func(i, j int) bool { return *tags[i].Key < *tags[j].Key })
-	out, err := c.RunInstances(ctx, &ec2.RunInstancesInput{
+	input := &ec2.RunInstancesInput{
 		ImageId: aws.String(t.AMI), InstanceType: types.InstanceType(t.InstanceType), MinCount: aws.Int32(1), MaxCount: aws.Int32(1), ClientToken: aws.String(p.Token(t)), KeyName: aws.String(cfg.KeyName),
 		// A specified subnet gives the idempotency token a stable AZ scope.
 		NetworkInterfaces:   []types.InstanceNetworkInterfaceSpecification{{DeviceIndex: aws.Int32(0), SubnetId: aws.String(cfg.SubnetID), Groups: cfg.SecurityGroupIDs, AssociatePublicIpAddress: aws.Bool(false), DeleteOnTermination: aws.Bool(true)}},
 		BlockDeviceMappings: []types.BlockDeviceMapping{{DeviceName: aws.String(t.RootDevice), Ebs: &types.EbsBlockDevice{VolumeSize: aws.Int32(cfg.RootVolumeGiB), VolumeType: types.VolumeTypeGp3, Encrypted: aws.Bool(true), DeleteOnTermination: aws.Bool(false)}}},
 		MetadataOptions:     &types.InstanceMetadataOptionsRequest{HttpTokens: types.HttpTokensStateRequired, HttpEndpoint: types.InstanceMetadataEndpointStateEnabled, HttpPutResponseHopLimit: aws.Int32(1)},
 		TagSpecifications:   []types.TagSpecification{{ResourceType: types.ResourceTypeInstance, Tags: tags}, {ResourceType: types.ResourceTypeVolume, Tags: tags}},
-	})
+	}
+	// One request per answer, as for the address calls. The caller reads a
+	// refusal as "nothing was launched" and withdraws the intent; behind the
+	// SDK's own retries that refusal could answer a second request, after a
+	// first one that launched and whose answer was lost. A throttle is the
+	// one answer repeated here: EC2 turned that very request away.
+	var out *ec2.RunInstancesOutput
+	var err error
+	for attempt := 1; ; attempt++ {
+		out, err = c.RunInstances(ctx, input, func(o *ec2.Options) { o.RetryMaxAttempts = 1 })
+		if !throttled(err) || attempt == launchAttempts {
+			break
+		}
+		timer := time.NewTimer(launchThrottleWait * time.Duration(attempt))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", err
+		case <-timer.C:
+		}
+	}
 	if err != nil {
 		return "", err
 	}
