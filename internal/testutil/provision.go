@@ -42,6 +42,10 @@ type Cloud struct {
 	ImageHook  func(*types.Image)
 	SubnetHook func(*types.Subnet)
 	TypeHook   func(*types.InstanceTypeInfo)
+
+	// RunAttempts holds, per RunInstances call, the retry limit the caller set
+	// (0: the SDK's own default, which repeats a request by itself).
+	RunAttempts []int
 }
 
 func (c *Cloud) DescribeSubnets(context.Context, *ec2.DescribeSubnetsInput, ...func(*ec2.Options)) (*ec2.DescribeSubnetsOutput, error) {
@@ -94,7 +98,14 @@ func (c *Cloud) DescribeInstances(_ context.Context, input *ec2.DescribeInstance
 	}
 	return &ec2.DescribeInstancesOutput{Reservations: []types.Reservation{{OwnerId: aws.String(c.Network.AWS.AccountID), Instances: append([]types.Instance(nil), c.Instances...)}}}, nil
 }
-func (c *Cloud) RunInstances(_ context.Context, input *ec2.RunInstancesInput, _ ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+func (c *Cloud) RunInstances(_ context.Context, input *ec2.RunInstancesInput, options ...func(*ec2.Options)) (*ec2.RunInstancesOutput, error) {
+	var o ec2.Options
+	for _, option := range options {
+		option(&o)
+	}
+	c.Mu.Lock()
+	c.RunAttempts = append(c.RunAttempts, o.RetryMaxAttempts)
+	c.Mu.Unlock()
 	if c.BeforeRun != nil {
 		if err := c.BeforeRun(input); err != nil {
 			return nil, err

@@ -75,7 +75,9 @@ address from a still-running server.
 A fleet whose provisioning never finished can be retired too:
 
 - A target that is still `pending` was never launched and has neither instance
-  nor address.
+  nor address. It is not taken at its word: EC2 is asked for that target's tags
+  as for a `launching` one, and a running or foreign instance that carries them
+  refuses the cleanup.
 - A target left `launching` (the launch was not answered) is resolved by asking
   EC2 for that target's tags. The terminated original, checked like any journaled
   instance, is recorded; a running or foreign instance is refused; nothing

@@ -52,21 +52,43 @@ func rejected(err error) bool {
 	return strings.HasPrefix(code, "InvalidIpamPool") || strings.HasPrefix(code, "InvalidPublicIpv4Pool")
 }
 
+// throttled reports that AWS turned the request away for its rate, by code or
+// by HTTP 429.
+func throttled(err error) bool {
+	var api smithy.APIError
+	if errors.As(err, &api) {
+		switch api.ErrorCode() {
+		case "RequestLimitExceeded", "Throttling", "ThrottlingException", "TooManyRequestsException":
+			return true
+		}
+	}
+	var answer interface{ HTTPStatusCode() int }
+	return errors.As(err, &answer) && answer.HTTPStatusCode() == 429
+}
+
 // refused is the wider test for a request that is safe to repeat (a launch
 // under its client token, an association of one address with one instance):
 // EC2 answered that it did not carry the request out. That is every client
 // error (HTTP 4xx: limits, permissions, parameters, state) and a refusal for
-// lack of capacity. A timeout, a throttle or a server fault says nothing.
-// Neither does IdempotentParameterMismatch: it reports that an earlier request
-// under the same client token succeeded, so an instance may exist.
+// lack of capacity. A timeout (also one the server reports, HTTP 408), a
+// throttle or a server fault says nothing. Neither does
+// IdempotentParameterMismatch: it reports that an earlier request under the
+// same client token succeeded, so an instance may exist.
+//
+// The reading holds only for a request sent once (RetryMaxAttempts = 1, as
+// every caller sets): an answer to a repeat says nothing about the first.
 func refused(err error) bool {
 	var api smithy.APIError
-	if !errors.As(err, &api) {
+	if !errors.As(err, &api) || throttled(err) {
+		return false
+	}
+	var answer interface{ HTTPStatusCode() int }
+	if errors.As(err, &answer) && answer.HTTPStatusCode() == 408 {
 		return false
 	}
 	code := api.ErrorCode()
 	switch code {
-	case "IdempotentParameterMismatch", "RequestLimitExceeded", "Throttling", "ThrottlingException":
+	case "IdempotentParameterMismatch", "RequestTimeout", "RequestTimeoutException":
 		return false
 	case "VcpuLimitExceeded", "InstanceLimitExceeded", "Unsupported", "IncorrectInstanceState", "Resource.AlreadyAssociated":
 		return true
