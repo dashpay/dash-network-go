@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"os"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -39,6 +40,13 @@ func runSeedTLS(ctx context.Context, args []string, out, stderr io.Writer) error
 	}
 	if fs.NArg() != 0 || timeout <= 0 {
 		return errors.New("named flags and positive timeout required")
+	}
+	// The result is never written over an existing file. Find that out before
+	// the seed is changed, not after: an apply cannot be run a second time.
+	if output != "" {
+		if _, e := os.Lstat(output); !os.IsNotExist(e) {
+			return errors.New("output already exists or cannot be inspected; no AWS/SSH calls made")
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

@@ -1,6 +1,12 @@
+import fcntl
+import http.server
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import socketserver
+import stat
 import subprocess
 import socket
 import ssl
@@ -169,6 +175,238 @@ class PreservationTests(unittest.TestCase):
         expected = {'containers': {}, 'files': {'/config': 'old'}}
         with self.assertRaisesRegex(worker.Failure, 'preserved-configuration-drift'):
             worker.assert_preserved(expected, {'containers': {}, 'files': {'/config': 'new'}}, 'helper')
+
+
+class PackageBackupTests(unittest.TestCase):
+    """The rollback package, built as the worker runs: as umask 077."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.umask, os.umask(0o077))
+        self.root = Path(self.tmp.name)/'operation'
+        self.root.mkdir()
+        # An installed package: its files, and the status record dpkg keeps.
+        self.installed = Path(self.tmp.name)/'installed'
+        for d in ['', 'usr', 'usr/bin', 'usr/lib', 'usr/lib/dashmate']:
+            (self.installed/d).mkdir()
+            (self.installed/d).chmod(0o755)
+        (self.installed/'usr/lib/dashmate/run').write_text('#!/bin/sh\n')
+        (self.installed/'usr/lib/dashmate/run').chmod(0o755)
+        (self.installed/'usr/lib/dashmate/data.json').write_text('{}\n')
+        (self.installed/'usr/lib/dashmate/data.json').chmod(0o644)
+        (self.installed/'usr/bin/dashmate').symlink_to('../lib/dashmate/run')
+        # As `dpkg-query -L` prints it: every directory down from the root.
+        self.listing = '/.\n' + ''.join(str(p) + '\n' for p in [*reversed(self.installed.parents[:-1]), self.installed, *sorted(self.installed.rglob('*'))])
+        self.status = ('Package: dashmate\nStatus: install ok installed\nPriority: optional\nSection: default\nInstalled-Size: 1\n'
+                       'Maintainer: Dash <ops@example.org>\nArchitecture: all\nVersion: 1.8.0\nConfig-Version: 1.8.0\nDescription: Dashmate\n distribution package\n')
+
+    def queries(self, real):
+        def run(args, timeout=60, data=None):
+            if args[0] == 'dpkg-query':
+                return (self.status if args[1] == '-s' else self.listing).encode()
+            return real(args, timeout, data)
+        return mock.patch.object(worker, 'run', side_effect=run)
+
+    def fake_dpkg_deb(self, seen, corrupt=False):
+        # dpkg-deb's own rule for the control directory, for hosts without dpkg.
+        def run(args, timeout=60, data=None):
+            if args[1] == '--build':
+                stage, out = Path(args[-2]), Path(args[-1])
+                seen['control'] = (stage/'DEBIAN').stat().st_mode & 0o7777
+                seen['fields'] = (stage/'DEBIAN/control').read_text()
+                seen['files'] = sorted(str(p.relative_to(stage)) for p in stage.rglob('*'))
+                worker.require(0o755 <= seen['control'] <= 0o775, 'command-failed')
+                out.write_bytes(b'archive')
+            else:
+                worker.require(not corrupt and Path(args[-1]).read_bytes() == b'archive', 'command-failed')
+            return b''
+        return run
+
+    def test_control_directory_is_buildable_whatever_the_umask(self):
+        seen = {}
+        with self.queries(self.fake_dpkg_deb(seen)):
+            worker.backup_package(self.root)
+        self.assertEqual(seen['control'], 0o755)
+        self.assertNotIn('Status:', seen['fields'])
+        self.assertNotIn('Config-Version:', seen['fields'])
+        self.assertIn('Description: Dashmate\n distribution package\n', seen['fields'])
+        self.assertEqual((self.root/'dashmate-rollback.deb').read_bytes(), b'archive')
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['dashmate-rollback.deb'])
+
+    def test_archive_of_an_interrupted_run_is_never_trusted(self):
+        (self.root/'dashmate-rollback.deb').write_bytes(b'half an arch')
+        (self.root/'package-stage/DEBIAN').mkdir(parents=True)
+        (self.root/'package-stage/left-behind').write_text('stale')
+        seen = {}
+        with self.queries(self.fake_dpkg_deb(seen)):
+            worker.backup_package(self.root)
+        self.assertEqual((self.root/'dashmate-rollback.deb').read_bytes(), b'archive')
+        self.assertNotIn('left-behind', seen['files'])
+
+    def test_archive_that_cannot_be_read_back_is_not_published(self):
+        (self.root/'dashmate-rollback.deb').write_bytes(b'half an arch')
+        with self.queries(self.fake_dpkg_deb({}, corrupt=True)), self.assertRaisesRegex(worker.Failure, 'command-failed'):
+            worker.backup_package(self.root)
+        self.assertFalse((self.root/'dashmate-rollback.deb').exists())
+
+    @unittest.skipUnless(shutil.which('dpkg-deb'), 'needs the real dpkg-deb (present on the CI runners)')
+    def test_real_dpkg_deb_builds_a_reinstallable_package(self):
+        (self.root/'dashmate-rollback.deb').write_bytes(b'half an arch')
+        with self.queries(worker.run):
+            worker.backup_package(self.root)
+        archive = str(self.root/'dashmate-rollback.deb')
+        def deb(action, *fields):
+            return subprocess.run(['dpkg-deb', action, archive, *fields], check=True, capture_output=True, text=True).stdout
+        deb('--info')
+        self.assertEqual(deb('--field', 'Package', 'Version').split(), ['Package:', 'dashmate', 'Version:', '1.8.0'])
+        # dpkg --install refuses a control file that carries database fields.
+        self.assertEqual(deb('--field', 'Status').strip(), '')
+        contents = {line.split()[5]: line for line in deb('--contents').splitlines()}
+        inside = '.' + str(self.installed)
+        self.assertTrue(contents['./'].startswith('d' + stat_mode(Path('/'))), contents['./'])
+        self.assertTrue(contents[inside + '/usr/lib/dashmate/'].startswith('drwxr-xr-x'))
+        self.assertTrue(contents[inside + '/usr/lib/dashmate/run'].startswith('-rwxr-xr-x'))
+        self.assertTrue(contents[inside + '/usr/lib/dashmate/data.json'].startswith('-rw-r--r--'))
+        self.assertTrue(contents[inside + '/usr/bin/dashmate'].endswith('-> ../lib/dashmate/run'))
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ['dashmate-rollback.deb'])
+
+
+def stat_mode(path):
+    return stat.filemode(path.stat().st_mode)[1:]
+
+
+def helper(**changes):
+    saved = {'Name': '/helper', 'Id': 'original', 'Image': 'sha256:image', 'State': {'Running': True},
+             'Config': {'Image': 'dashpay/dashmate-helper:1', 'Hostname': 'helper', 'Labels': {'com.docker.compose.service': 'dashmate_helper'}},
+             'HostConfig': {'RestartPolicy': {'Name': 'on-failure', 'MaximumRetryCount': 3}},
+             'NetworkSettings': {'Networks': {'seed': {'Aliases': ['helper'], 'Links': None, 'IPAMConfig': None, 'Gateway': '172.18.0.1'}}}}
+    return dict(saved, **changes)
+
+
+class HelperRestoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def restore(self, present, run=None, created='recreated'):
+        calls = []
+        def record(args, timeout=60, data=None):
+            calls.append(args)
+            if run:
+                run(args)
+            return b''
+        with mock.patch.object(worker, 'containers', return_value=present), mock.patch.object(worker, 'run', side_effect=record), mock.patch.object(worker, 'docker_create', return_value=created) as create:
+            worker.restore_helper(helper(), self.root)
+        return calls, create
+
+    def test_retry_after_the_helper_was_recreated(self):
+        def start_fails(args):
+            worker.require(args[:2] != ['docker', 'start'], 'command-failed')
+        with self.assertRaises(worker.Failure):
+            self.restore([], run=start_fails)
+        # The first attempt recreated the helper: it has a new ID now, and
+        # Docker reports the definition it was given with its own additions.
+        calls, create = self.restore([helper(Id='recreated', Config=dict(helper()['Config'], Domainname=''))])
+        create.assert_not_called()
+        self.assertEqual(calls, [['docker', 'update', '--restart=on-failure:3', 'helper'], ['docker', 'start', 'helper']])
+
+    def test_recreated_helper_without_a_journal_is_known_by_its_definition(self):
+        calls, create = self.restore([helper(Id='recreated')])
+        create.assert_not_called()
+        self.assertEqual(len(calls), 2)
+
+    def test_another_container_under_the_helper_name_is_refused(self):
+        for other in [helper(Id='other', Image='sha256:other'), helper(Id='other', Config={'Image': 'something/else'})]:
+            with self.assertRaisesRegex(worker.Failure, 'helper-replaced-externally'):
+                self.restore([other])
+
+    def test_recreated_from_the_saved_definition_by_the_api_the_daemon_runs(self):
+        seen = {}
+        class Daemon(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                seen.update(path=self.path, body=json.loads(self.rfile.read(int(self.headers['Content-Length']))))
+                answer = b'{"Id":"recreated","Warnings":[]}'
+                self.send_response(201); self.send_header('Content-Length', str(len(answer))); self.end_headers()
+                self.wfile.write(answer)
+            def log_message(self, *_):
+                pass
+        with socketserver.UnixStreamServer(str(self.root/'docker.sock'), Daemon) as daemon:
+            thread = threading.Thread(target=daemon.handle_request, daemon=True)
+            thread.start()
+            with mock.patch.object(worker, 'DOCKER_SOCKET', str(self.root/'docker.sock')), mock.patch.object(worker, 'containers', return_value=[]), mock.patch.object(worker, 'run', return_value=b''):
+                worker.restore_helper(helper(), self.root)
+            thread.join(5)
+        # Any version prefix is one that some Docker Engine refuses.
+        self.assertEqual(seen['path'], '/containers/create?name=helper')
+        self.assertEqual(seen['body']['Image'], 'sha256:image')
+        self.assertEqual(seen['body']['HostConfig'], helper()['HostConfig'])
+        self.assertEqual(seen['body']['NetworkingConfig'], {'EndpointsConfig': {'seed': {'Aliases': ['helper']}}})
+        self.assertEqual(json.loads((self.root/'helper-restored.json').read_text()), {'id': 'recreated'})
+
+
+class AbandonTests(unittest.TestCase):
+    """A failed adoption puts the original pair back while its renewal may still run."""
+
+    SOURCE = ('from pathlib import Path\n'
+              'def recover(root, config): pass\n'
+              'def write_existing(path, data): Path(path).write_bytes(data)\n'
+              'def reload(config): Path(config["reloaded"]).touch()\n')
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for name, value in [('served.crt', b'staging-cert'), ('served.key', b'staging-key'), ('original-certificate', b'old-cert'), ('original-key', b'old-key')]:
+            (self.root/name).write_bytes(value)
+        self.config = {'certificate': str(self.root/'served.crt'), 'key': str(self.root/'served.key'), 'reloaded': str(self.root/'reloaded')}
+        self.q = {'target': {'name': 'seed-1', 'helper': 'helper'}, 'plan': {'acmeImage': 'lego@sha256:1'}, 'renewSource': self.SOURCE}
+        # The renewal service, started by the adoption and still running.
+        self.service = open(self.root/'renew.lock', 'a')
+        self.addCleanup(self.service.close)
+        fcntl.flock(self.service, fcntl.LOCK_EX)
+        self.calls = []
+
+    def host(self, stop=0, disable=5):
+        def run(args, **_):
+            self.calls.append(args)
+            code = 0
+            if args[:2] == ['systemctl', 'disable']:
+                code = disable  # A timer systemd never loaded.
+            if args[:2] == ['systemctl', 'stop']:
+                code = stop
+                if code == 0:
+                    fcntl.flock(self.service, fcntl.LOCK_UN)
+            return subprocess.CompletedProcess(args, code, b'', b'')
+        return mock.patch.object(worker.subprocess, 'run', side_effect=run)
+
+    def test_running_renewal_is_stopped_before_its_lock_is_taken(self):
+        with self.host():
+            worker.abandon(self.q, self.root, self.config, helper())
+        self.assertEqual((self.root/'served.crt').read_bytes(), b'old-cert')
+        self.assertEqual((self.root/'served.key').read_bytes(), b'old-key')
+        self.assertTrue((self.root/'reloaded').exists())
+        self.assertLess(self.calls.index(['systemctl', 'daemon-reload']), self.calls.index(['systemctl', 'stop', 'dashnet-seed-1-tls.service']))
+        # The whole restart policy: "on-failure" alone means retry for ever.
+        self.assertEqual(self.calls[-2:], [['docker', 'update', '--restart=on-failure:3', 'helper'], ['docker', 'start', 'helper']])
+
+    def test_lock_held_by_a_renewal_is_not_waited_for(self):
+        # What the adoption's failure path met before it stopped the service.
+        with self.host(), self.assertRaises(BlockingIOError):
+            worker.restore_original(self.root, self.config, self.SOURCE)
+        self.assertEqual((self.root/'served.crt').read_bytes(), b'staging-cert')
+
+    def test_service_that_does_not_stop_ends_the_restore(self):
+        with self.host(stop=1), self.assertRaisesRegex(worker.Failure, 'command-failed'):
+            worker.abandon(self.q, self.root, self.config, helper())
+        self.assertEqual((self.root/'served.crt').read_bytes(), b'staging-cert')
+
+    def test_foreign_acme_container_is_not_stopped(self):
+        foreign = [{'Name': '/dashnet-seed-1-acme', 'Config': {'Image': 'someone/else'}}]
+        with self.host(), mock.patch.object(worker, 'containers', return_value=foreign), self.assertRaisesRegex(worker.Failure, 'acme-container-ownership-mismatch'):
+            worker.quiesce(self.q['target'], self.q['plan'])
+        self.assertNotIn(['docker', 'stop', '--time', '20', 'dashnet-seed-1-acme'], self.calls)
 
 
 if __name__ == '__main__':

@@ -144,19 +144,31 @@ def check_retirement():
 
 
 def backup_package(root):
+    # Always rebuilt from the installed package: an archive or stage left by an
+    # interrupted run is never trusted. The archive appears under its final
+    # name only after dpkg-deb has read all of it back.
     archive = root / 'dashmate-rollback.deb'
-    if archive.exists():
-        return
+    building = root / 'dashmate-rollback.deb.building'
     stage = root / 'package-stage'
-    stage.mkdir(mode=0o700, exist_ok=True)
-    (stage / 'DEBIAN').mkdir(exist_ok=True)
+    require(not stage.is_symlink(), 'unsafe-package-stage')
+    if stage.exists():
+        shutil.rmtree(stage)
+    for leftover in [archive, building]:
+        leftover.unlink(missing_ok=True)
+    stage.mkdir(mode=0o700)
+    # This worker runs with umask 077 and dpkg-deb refuses a control directory
+    # outside 0755..0775: state the modes, never inherit them.
+    (stage / 'DEBIAN').mkdir()
+    (stage / 'DEBIAN').chmod(0o755)
     control = run(['dpkg-query', '-s', 'dashmate']).decode()
-    control = '\n'.join(line for line in control.splitlines() if not line.startswith(('Status:', 'Config-Version:'))) + '\n'
+    # Fields of the status database that a package's own control file may not carry.
+    control = '\n'.join(line for line in control.splitlines() if not line.startswith(('Status:', 'Config-Version:', 'Triggers-Pending:', 'Triggers-Awaited:'))) + '\n'
     (stage / 'DEBIAN/control').write_text(control)
+    (stage / 'DEBIAN/control').chmod(0o644)
     for line in run(['dpkg-query', '-L', 'dashmate']).decode().splitlines():
         source = Path(line)
         require(source.is_absolute() and '..' not in source.parts, 'invalid-package-path')
-        if str(source) in ['/', '/.'] or not source.exists():
+        if str(source) in ['/', '/.'] or not os.path.lexists(source):
             continue
         dest = stage / str(source).lstrip('/')
         if source.is_symlink():
@@ -169,20 +181,53 @@ def backup_package(root):
         else:
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, dest)
-    run(['dpkg-deb', '--build', '--root-owner-group', '-Zgzip', '-z1', str(stage), str(archive)], timeout=300)
-    run(['dpkg-deb', '--info', str(archive)])
+    # The stage root becomes the archive's "./" entry: give it the mode of the
+    # directory it stands for, not this private staging mode.
+    stage.chmod(Path('/').stat().st_mode & 0o7777)
+    run(['dpkg-deb', '--build', '--root-owner-group', '-Zgzip', '-z1', str(stage), str(building)], timeout=300)
+    run(['dpkg-deb', '--info', str(building)])
+    run(['dpkg-deb', '--contents', str(building)], timeout=300)  # reads the whole data member
+    os.replace(building, archive)
+    shutil.rmtree(stage)
 
 
-def restore_helper(saved):
+DOCKER_SOCKET = '/var/run/docker.sock'
+
+
+def docker_create(name, body):
+    """Create a container through the Docker socket (no secret in any argv)."""
+    class Docker(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(30)
+            self.sock.connect(DOCKER_SOCKET)
+    client = Docker('localhost')
+    try:
+        # No version prefix: the daemon answers with the API version it runs.
+        # A fixed newer version is refused by every older Engine.
+        client.request('POST', '/containers/create?name=' + name, json.dumps(body), {'Content-Type': 'application/json'})
+        response = client.getresponse()
+        data = response.read()
+        require(response.status == 201, 'helper-restore-failed')
+        return json.loads(data)['Id']
+    finally:
+        client.close()
+
+
+def restart_policy(c):
+    policy = c['HostConfig']['RestartPolicy']
+    restart = policy['Name'] or 'no'
+    if restart == 'on-failure' and policy.get('MaximumRetryCount'):
+        restart += ':' + str(policy['MaximumRetryCount'])
+    return restart
+
+
+def restore_helper(saved, root):
     """Recreate only the retired helper, via the Docker API (no secret argv)."""
     name = saved['Name'].lstrip('/')
     existing = {c['Name'].lstrip('/'): c for c in containers()}
+    journal = root / 'helper-restored.json'
     if name not in existing:
-        class Docker(http.client.HTTPConnection):
-            def connect(self):
-                self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.sock.settimeout(30)
-                self.sock.connect('/var/run/docker.sock')
         body = dict(saved['Config'])
         body['Image'] = saved['Image']  # Exact local image ID, never a moved tag.
         body['HostConfig'] = saved['HostConfig']
@@ -190,23 +235,61 @@ def restore_helper(saved):
             name: {k: v for k, v in config.items() if k in ['Aliases', 'Links', 'IPAMConfig'] and v is not None}
             for name, config in saved['NetworkSettings']['Networks'].items()
         }}
-        client = Docker('localhost')
-        try:
-            client.request('POST', '/v1.45/containers/create?name=' + name, json.dumps(body), {'Content-Type': 'application/json'})
-            response = client.getresponse()
-            response.read()
-            require(response.status == 201, 'helper-restore-failed')
-        finally:
-            client.close()
+        atomic(journal, {'id': docker_create(name, body)})
     else:
-        require(existing[name]['Id'] == saved['Id'], 'helper-replaced-externally')
-    policy = saved['HostConfig']['RestartPolicy']
-    restart = policy['Name']
-    if restart == 'on-failure' and policy.get('MaximumRetryCount'):
-        restart += ':' + str(policy['MaximumRetryCount'])
-    run(['docker', 'update', '--restart=' + restart, name])
+        # The original, the container an earlier rollback attempt recreated, or
+        # (that attempt died before its journal) one of the same definition.
+        c = existing[name]
+        restored = json.loads(journal.read_text())['id'] if journal.exists() else None
+        require(c['Id'] in [saved['Id'], restored] or (c['Image'] == saved['Image'] and c['Config'] == saved['Config']), 'helper-replaced-externally')
+    run(['docker', 'update', '--restart=' + restart_policy(saved), name])
     if saved['State']['Running']:
         run(['docker', 'start', name])
+
+
+def quiesce(t, plan):
+    """Stop every writer of the served certificate: timer, service, ACME client."""
+    unit = 'dashnet-' + t['name'] + '-tls'
+    run(['systemctl', 'daemon-reload'])
+    for args in [['disable', '--now', unit + '.timer'], ['stop', unit + '.service']]:
+        # Exit 5: systemd never loaded the unit, so nothing of it runs.
+        p = subprocess.run(['systemctl'] + args, capture_output=True, timeout=120)
+        require(p.returncode in [0, 5], 'command-failed')
+    for suffix in ['-acme', '-acme-staging']:
+        name = 'dashnet-' + t['name'] + suffix
+        matches = [c for c in containers() if c['Name'].lstrip('/') == name]
+        if matches:
+            require(matches[0]['Config']['Image'] == plan['acmeImage'], 'acme-container-ownership-mismatch')
+            run(['docker', 'stop', '--time', '20', name])
+
+
+def restore_original(root, config, source, served=False):
+    """Put back the certificate pair that was served before the adoption.
+
+    Callers quiesce first: the lock is taken without waiting, so a renewal
+    still running would otherwise end this with BlockingIOError."""
+    ns = {'__name__': 'seed_renew'}; exec(source, ns)
+    with open(root / 'renew.lock', 'a') as renewal_lock:
+        fcntl.flock(renewal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        ns['recover'](root, config)
+        ns['write_existing'](config['key'], (root / 'original-key').read_bytes())
+        original = (root / 'original-certificate').read_bytes()
+        ns['write_existing'](config['certificate'], original)
+        ns['reload'](config)
+        if served:
+            ns['wait_peer'](config, ns['leaf_der'](original), verify=False)
+
+
+def abandon(q, root, config, helper):
+    """Undo a failed adoption that has not retired anything yet.
+
+    The renewal service may still be running (its start can outlast the wait
+    for it) and holds the renewal lock: stop it before taking that lock."""
+    quiesce(q['target'], q['plan'])
+    restore_original(root, config, q['renewSource'])
+    run(['docker', 'update', '--restart=' + restart_policy(helper), q['target']['helper']])
+    if helper['State']['Running']:
+        run(['docker', 'start', q['target']['helper']])
 
 
 def rollback(q, root):
@@ -218,30 +301,14 @@ def rollback(q, root):
         require(state['planId'] == plan['id'], 'rollback-plan-mismatch')
         b, _ = observe(t, allow_retired=True)
         assert_preserved(state['baseline'], b, t['helper'])
-        unit = 'dashnet-' + t['name'] + '-tls'
-        run(['systemctl', 'disable', '--now', unit + '.timer'])
-        run(['systemctl', 'stop', unit + '.service'])
-        for suffix in ['-acme', '-acme-staging']:
-            name = 'dashnet-' + t['name'] + suffix
-            matches = [c for c in containers() if c['Name'].lstrip('/') == name]
-            if matches:
-                require(matches[0]['Config']['Image'] == plan['acmeImage'], 'acme-container-ownership-mismatch')
-                run(['docker', 'stop', '--time', '20', name])
+        quiesce(t, plan)
         config = json.loads((root / 'tls.json').read_text())
-        ns = {'__name__': 'seed_renew'}; exec((root / 'renew.py').read_text(), ns)
-        with open(root / 'renew.lock', 'a') as renewal_lock:
-            fcntl.flock(renewal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            ns['recover'](root, config)
-            ns['write_existing'](config['key'], (root / 'original-key').read_bytes())
-            original_cert = (root / 'original-certificate').read_bytes()
-            ns['write_existing'](config['certificate'], original_cert)
-            ns['reload'](config)
-            ns['wait_peer'](config, ns['leaf_der'](original_cert), verify=False)
+        restore_original(root, config, (root / 'renew.py').read_text(), served=True)
         if package() != state['baseline']['package']:
             require(not package().startswith('installed '), 'different-dashmate-package-installed')
             run(['dpkg', '--install', str(root / 'dashmate-rollback.deb')], timeout=120)
         saved = json.loads((root / 'containers.private.json').read_text())
-        restore_helper(next(c for c in saved if c['Name'].lstrip('/') == t['helper']))
+        restore_helper(next(c for c in saved if c['Name'].lstrip('/') == t['helper']), root)
         b, cs = observe(t)
         assert_preserved(state['baseline'], b, t['helper'])
         require(b['package'] == state['baseline']['package'], 'package-restore-mismatch')
@@ -330,17 +397,7 @@ def apply(q, root):
         except Exception:
             # Before retirement, restore original TLS and the helper restart
             # policy. Keep the journal/artifacts; never silently re-apply.
-            ns = {'__name__': 'seed_renew'}; exec(q['renewSource'], ns)
-            with open(root / 'renew.lock', 'a') as renewal_lock:
-                fcntl.flock(renewal_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                ns['recover'](root, config)
-                ns['write_existing'](config['key'], (root / 'original-key').read_bytes())
-                ns['write_existing'](config['certificate'], (root / 'original-certificate').read_bytes())
-                ns['reload'](config)
-            policy = helper['HostConfig']['RestartPolicy']['Name']
-            run(['docker', 'update', '--restart=' + policy, t['helper']])
-            if helper['State']['Running']:
-                run(['docker', 'start', t['helper']])
+            abandon(q, root, config, helper)
             state['phase'] = 'rolled-back'; atomic(record, state)
             raise
         # No package maintainer scripts, no purge, no volumes removed. Historical
