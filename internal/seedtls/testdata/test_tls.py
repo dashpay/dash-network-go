@@ -1,3 +1,4 @@
+import datetime
 import fcntl
 import http.server
 import importlib.util
@@ -277,11 +278,30 @@ def stat_mode(path):
 
 
 def helper(**changes):
-    saved = {'Name': '/helper', 'Id': 'original', 'Image': 'sha256:image', 'State': {'Running': True},
+    saved = {'Name': '/helper', 'Id': 'original', 'Image': 'sha256:image', 'Created': '2026-11-01T10:00:00.123456789Z', 'State': {'Running': True},
              'Config': {'Image': 'dashpay/dashmate-helper:1', 'Hostname': 'helper', 'Labels': {'com.docker.compose.service': 'dashmate_helper'}},
-             'HostConfig': {'RestartPolicy': {'Name': 'on-failure', 'MaximumRetryCount': 3}},
+             'HostConfig': {'RestartPolicy': {'Name': 'on-failure', 'MaximumRetryCount': 3}, 'NetworkMode': 'seed',
+                            'Binds': ['/home/dashmate/.dashmate:/home/dashmate/.dashmate', '/var/run/docker.sock:/var/run/docker.sock']},
+             'Mounts': [{'Type': 'bind', 'Source': '/home/dashmate/.dashmate', 'Destination': '/home/dashmate/.dashmate', 'Mode': '', 'RW': True},
+                        {'Type': 'bind', 'Source': '/var/run/docker.sock', 'Destination': '/var/run/docker.sock', 'Mode': '', 'RW': True},
+                        {'Type': 'volume', 'Name': 'a1' * 32, 'Source': '/var/lib/docker/volumes/' + 'a1' * 32 + '/_data', 'Destination': '/tmp/cache', 'RW': True}],
              'NetworkSettings': {'Networks': {'seed': {'Aliases': ['helper'], 'Links': None, 'IPAMConfig': None, 'Gateway': '172.18.0.1'}}}}
     return dict(saved, **changes)
+
+
+# When a rollback journaled that it was about to recreate the helper.
+INTENT = int(datetime.datetime(2026, 11, 28, 21, 0, 0, tzinfo=datetime.timezone.utc).timestamp())
+
+
+def recreated(**changes):
+    """The copy restore_helper created, as a daemon reports it: a new ID and
+    creation time, the image recorded as the create named it (by ID, where the
+    original was created by reference), mounts listed in another order, and an
+    anonymous volume under a name Docker made up anew."""
+    saved = helper()
+    copy = dict(saved, Id='recreated', Created='2026-11-28T21:00:02.987654321Z', Config=dict(saved['Config'], Image=saved['Image']),
+                Mounts=[dict(saved['Mounts'][2], Name='b2' * 32, Source='/var/lib/docker/volumes/' + 'b2' * 32 + '/_data'), saved['Mounts'][1], saved['Mounts'][0]])
+    return dict(copy, **changes)
 
 
 class HelperRestoreTests(unittest.TestCase):
@@ -289,6 +309,7 @@ class HelperRestoreTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        self.journal = self.root/'helper-restored.json'
 
     def restore(self, present, run=None, created='recreated'):
         calls = []
@@ -308,14 +329,54 @@ class HelperRestoreTests(unittest.TestCase):
             self.restore([], run=start_fails)
         # The first attempt recreated the helper: it has a new ID now, and
         # Docker reports the definition it was given with its own additions.
-        calls, create = self.restore([helper(Id='recreated', Config=dict(helper()['Config'], Domainname=''))])
+        # Its ID was written down, so it is known by that alone.
+        calls, create = self.restore([recreated(Config=dict(recreated()['Config'], Domainname=''))])
         create.assert_not_called()
         self.assertEqual(calls, [['docker', 'update', '--restart=on-failure:3', 'helper'], ['docker', 'start', 'helper']])
+        self.assertEqual(json.loads(self.journal.read_text()), {'id': 'recreated'})
 
-    def test_recreated_helper_without_a_journal_is_known_by_its_definition(self):
-        calls, create = self.restore([helper(Id='recreated')])
+    def test_helper_of_a_create_that_died_before_its_record_is_taken_up(self):
+        # The attempt journaled its intent, created the helper and died before
+        # it could write the new ID down.
+        self.journal.write_text(json.dumps({'creating': True, 'at': INTENT}))
+        calls, create = self.restore([recreated()])
         create.assert_not_called()
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls, [['docker', 'update', '--restart=on-failure:3', 'helper'], ['docker', 'start', 'helper']])
+        self.assertEqual(json.loads(self.journal.read_text()), {'id': 'recreated'})
+
+    def test_unknown_helper_without_a_journaled_create_is_refused(self):
+        # No create of ours was in flight: whoever made it, it is not ours,
+        # whether Docker reports its image by ID or by the original reference.
+        for other in [recreated(), recreated(Config=helper()['Config'])]:
+            with self.assertRaisesRegex(worker.Failure, 'helper-replaced-externally'):
+                self.restore([other])
+            self.assertFalse(self.journal.exists())
+
+    def test_journaled_create_does_not_cover_a_different_container(self):
+        saved = helper()
+        host = saved['HostConfig']
+        different = {
+            'another bind': dict(HostConfig=dict(host, Binds=host['Binds'][:1] + ['/:/host'])),
+            'a bind left out': dict(HostConfig=dict(host, Binds=host['Binds'][:1])),
+            'another restart policy': dict(HostConfig=dict(host, RestartPolicy={'Name': 'always', 'MaximumRetryCount': 0})),
+            'another network mode': dict(HostConfig=dict(host, NetworkMode='host')),
+            'another network': dict(NetworkSettings={'Networks': {'elsewhere': {}}}),
+            'a mount elsewhere': dict(Mounts=[dict(saved['Mounts'][0], Source='/etc')] + saved['Mounts'][1:]),
+            'a read-only mount': dict(Mounts=[dict(saved['Mounts'][0], RW=False)] + saved['Mounts'][1:]),
+            'older than the intent': dict(Created='2026-11-28T20:59:59.999999999Z'),
+            'a creation time nobody can read': dict(Created='yesterday'),
+            'another image': dict(Image='sha256:other'),
+            'another command': dict(Config=dict(saved['Config'], Cmd=['sh'])),
+        }
+        for name, change in different.items():
+            # Reported by reference too: a fault in the image comparison alone
+            # must not be what refuses these.
+            for config in [{}, dict(Config=saved['Config'])]:
+                with self.subTest(name, byReference=bool(config)):
+                    self.journal.write_text(json.dumps({'creating': True, 'at': INTENT}))
+                    with self.assertRaisesRegex(worker.Failure, 'helper-replaced-externally'):
+                        self.restore([recreated(**dict(config, **change))])
+                    self.assertEqual(json.loads(self.journal.read_text()), {'creating': True, 'at': INTENT})
 
     def test_another_container_under_the_helper_name_is_refused(self):
         for other in [helper(Id='other', Image='sha256:other'), helper(Id='other', Config={'Image': 'something/else'})]:
@@ -323,9 +384,11 @@ class HelperRestoreTests(unittest.TestCase):
                 self.restore([other])
 
     def test_recreated_from_the_saved_definition_by_the_api_the_daemon_runs(self):
-        seen = {}
+        seen, journal, before = {}, self.journal, int(datetime.datetime.now(datetime.timezone.utc).timestamp())
         class Daemon(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
+                # What a retry would find had the worker died right here.
+                seen.update(intent=json.loads(journal.read_text()) if journal.exists() else None)
                 seen.update(path=self.path, body=json.loads(self.rfile.read(int(self.headers['Content-Length']))))
                 answer = b'{"Id":"recreated","Warnings":[]}'
                 self.send_response(201); self.send_header('Content-Length', str(len(answer))); self.end_headers()
@@ -343,7 +406,11 @@ class HelperRestoreTests(unittest.TestCase):
         self.assertEqual(seen['body']['Image'], 'sha256:image')
         self.assertEqual(seen['body']['HostConfig'], helper()['HostConfig'])
         self.assertEqual(seen['body']['NetworkingConfig'], {'EndpointsConfig': {'seed': {'Aliases': ['helper']}}})
-        self.assertEqual(json.loads((self.root/'helper-restored.json').read_text()), {'id': 'recreated'})
+        # The intent is on disk before the daemon is asked, the new ID after.
+        self.assertIsNotNone(seen['intent'], 'nothing journaled before the create')
+        self.assertIs(seen['intent'].get('creating'), True)
+        self.assertGreaterEqual(seen['intent']['at'], before)
+        self.assertEqual(json.loads(self.journal.read_text()), {'id': 'recreated'})
 
 
 class AbandonTests(unittest.TestCase):
@@ -367,6 +434,14 @@ class AbandonTests(unittest.TestCase):
         self.addCleanup(self.service.close)
         fcntl.flock(self.service, fcntl.LOCK_EX)
         self.calls = []
+        # The unit files the adoption wrote before it changed anything.
+        self.units = self.root/'units'
+        self.units.mkdir()
+        for ext in ['service', 'timer']:
+            (self.units/('dashnet-seed-1-tls.' + ext)).write_text('[Unit]\n')
+        units = mock.patch.object(worker, 'UNITS', self.units, create=True)
+        units.start()
+        self.addCleanup(units.stop)
 
     def host(self, stop=0, disable=5):
         def run(args, **_):
@@ -374,12 +449,27 @@ class AbandonTests(unittest.TestCase):
             code = 0
             if args[:2] == ['systemctl', 'disable']:
                 code = disable  # A timer systemd never loaded.
+                if not (self.units/args[-1]).exists():
+                    code = 1  # systemd: "Unit file ... does not exist."
             if args[:2] == ['systemctl', 'stop']:
                 code = stop
                 if code == 0:
                     fcntl.flock(self.service, fcntl.LOCK_UN)
             return subprocess.CompletedProcess(args, code, b'', b'')
         return mock.patch.object(worker.subprocess, 'run', side_effect=run)
+
+    def test_timer_whose_unit_file_is_gone_is_stopped_not_disabled(self):
+        (self.units/'dashnet-seed-1-tls.timer').unlink()
+        with self.host(), mock.patch.object(worker, 'containers', return_value=[]):
+            worker.quiesce(self.q['target'], self.q['plan'])
+        # Nothing to disable, but whatever systemd still holds of it is stopped.
+        self.assertEqual(self.calls, [['systemctl', 'daemon-reload'], ['systemctl', 'stop', 'dashnet-seed-1-tls.timer'], ['systemctl', 'stop', 'dashnet-seed-1-tls.service']])
+
+    def test_timer_that_cannot_be_disabled_ends_the_restore(self):
+        # The file is there: exit 1 is a failure, not a missing unit.
+        with self.host(disable=1), mock.patch.object(worker, 'containers', return_value=[]), self.assertRaisesRegex(worker.Failure, 'command-failed'):
+            worker.quiesce(self.q['target'], self.q['plan'])
+        self.assertNotIn(['systemctl', 'stop', 'dashnet-seed-1-tls.service'], self.calls)
 
     def test_running_renewal_is_stopped_before_its_lock_is_taken(self):
         with self.host():

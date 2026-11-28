@@ -142,6 +142,11 @@ reinstalls the captured package if removed, and restores the exact original
 helper definition using its local image ID. It refuses changed preserved
 workloads, another operation ID, or an externally replaced helper. A rollback
 that stopped part-way can be run again with the same plan: the helper it already
-recreated is recognised (`helper-restored.json`), not refused. Backups and
+recreated is recognised, not refused. `helper-restored.json` records the intent
+before the helper is created and its new ID afterwards. A helper whose ID was
+never written down (the rollback died in between) is taken up only on that
+recorded intent, and only if it has the saved image, configuration, restart
+policy, mounts and networks and was created after the intent; without the
+record, any helper but the original is refused. Backups and
 data volumes are retained. It deliberately reports `healthy: false`: restoring
 the previous expired certificate reverses the change, not the original outage.
