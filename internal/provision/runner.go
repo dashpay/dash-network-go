@@ -60,7 +60,9 @@ func (d *Predecessor) validate(p Plan) error {
 		}
 		return nil
 	}
-	if p.Succeeds == "" || d.PlanID != p.Succeeds || d.Revision < 1 || d.Archive != p.Key()+"#retired#"+d.PlanID+"#"+strconv.FormatInt(d.Revision, 10) || len(d.Instances) == 0 || len(d.Instances) > 100 || !sort.StringsAreSorted(d.Instances) {
+	// The list must be there, but may be empty ("instances": []): a predecessor
+	// none of whose launches was accepted had no instance.
+	if p.Succeeds == "" || d.PlanID != p.Succeeds || d.Revision < 1 || d.Archive != p.Key()+"#retired#"+d.PlanID+"#"+strconv.FormatInt(d.Revision, 10) || d.Instances == nil || len(d.Instances) > 100 || !sort.StringsAreSorted(d.Instances) {
 		return errors.New("invalid predecessor in operation journal")
 	}
 	for i, id := range d.Instances {
@@ -75,7 +77,9 @@ func (d *Predecessor) validate(p Plan) error {
 // network is gone: address retirement finished, which ReleaseAddresses reaches
 // only after it has seen every journaled instance terminated (or purged) under
 // this plan's ownership and every address absent by its exact ID. Nothing
-// weaker counts, so a plan without IPAM addresses can never be retired.
+// weaker counts, so a plan without IPAM addresses can never be retired. A
+// target left "pending" by address retirement was never launched: retirement
+// resolves every launch intent to an instance or to none before it finishes.
 func (r Record) Retired() error {
 	if err := r.ValidateAddressCleanup(r.Plan); err != nil {
 		return err
@@ -85,6 +89,9 @@ func (r Record) Retired() error {
 	}
 	for _, t := range r.Plan.Targets {
 		n := r.Nodes[t.Name]
+		if n.Phase == "pending" && n.InstanceID == "" && n.Address == nil {
+			continue
+		}
 		if n.Phase != "present" || n.InstanceID == "" || (n.Address != nil && n.Address.Phase != "released") {
 			return fmt.Errorf("operation is not retired: %s is unresolved", t.Name)
 		}
@@ -107,7 +114,9 @@ func NewSuccessor(p Plan, retired Record) (Record, error) {
 	r := NewRecord(p)
 	d := &Predecessor{PlanID: retired.Plan.ID, Revision: retired.Revision, Archive: retired.Plan.ArchiveKey(retired.Revision), Instances: []string{}}
 	for _, n := range retired.Nodes {
-		d.Instances = append(d.Instances, n.InstanceID)
+		if n.InstanceID != "" {
+			d.Instances = append(d.Instances, n.InstanceID)
+		}
 	}
 	sort.Strings(d.Instances)
 	r.Predecessor = d
@@ -319,18 +328,34 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud EC2, sto
 		if err = ctx.Err(); err != nil {
 			return
 		}
+		previous := node
+		if node.Phase == "launching" {
+			// reconcile let this intent through: see StaleLaunchAfter.
+			report(fmt.Sprintf("no instance for %s %s after the launch attempt; repeating it under the same idempotency token", t.Name, time.Since(node.AttemptedAt).Round(time.Second)))
+		}
 		// Reassert ownership via a conditional journal write immediately before AWS.
 		node.Phase = "launching"
 		node.AttemptedAt = time.Now().UTC()
 		r.Nodes[t.Name] = node
 		if err = save(); err != nil {
+			// Nothing was requested: the interruption must not record an attempt.
+			r.Nodes[t.Name] = previous
 			return
 		}
 		report("launching " + t.Name)
 		var id string
 		id, err = launch(ctx, p, t, cloud)
 		if err != nil {
-			err = fmt.Errorf("launch %s (outcome may be uncertain; resume reconciles, never blindly relaunches): %w", t.Name, err)
+			if refused(err) {
+				// EC2 refused the request without acting on it: nothing was launched.
+				r.Nodes[t.Name] = NodeProgress{Phase: "pending", EC2State: "unknown"}
+				err = fmt.Errorf("launch %s rejected, nothing launched; fix and resume: %w", t.Name, err)
+				if e := save(); e != nil {
+					err = errors.Join(err, e)
+				}
+				return
+			}
+			err = fmt.Errorf("launch %s (outcome may be uncertain; resume reconciles, and repeats a launch only under its idempotency token once it is stale): %w", t.Name, err)
 			return
 		}
 		node.InstanceID = id

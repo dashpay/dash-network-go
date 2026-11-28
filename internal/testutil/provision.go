@@ -2,7 +2,6 @@ package testutil
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -11,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
+	"github.com/aws/smithy-go"
 	"github.com/dashpay/dash-network-go/internal/spec"
 )
 
@@ -105,7 +105,12 @@ func (c *Cloud) RunInstances(_ context.Context, input *ec2.RunInstancesInput, _ 
 	c.Requests = append(c.Requests, input)
 	for _, i := range c.Instances {
 		if aws.ToString(i.ClientToken) == aws.ToString(input.ClientToken) {
-			return nil, errors.New("runner unexpectedly repeated an EC2 request")
+			// As EC2: a repeated client token starts nothing. It answers with the
+			// instance of the first request, or refuses changed parameters.
+			if aws.ToString(i.ImageId) != aws.ToString(input.ImageId) || i.InstanceType != input.InstanceType {
+				return nil, &smithy.GenericAPIError{Code: "IdempotentParameterMismatch", Message: "token reused with other parameters"}
+			}
+			return &ec2.RunInstancesOutput{Instances: []types.Instance{i}}, nil
 		}
 	}
 	architecture := types.ArchitectureValuesArm64

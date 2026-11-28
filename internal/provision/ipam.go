@@ -33,7 +33,8 @@ type AddressProgress struct {
 }
 
 // StaleAllocationAfter bounds how long an allocation intent without a visible
-// tagged address is treated as possibly in flight.
+// tagged address, or an association intent whose address is still visibly
+// detached, is treated as possibly in flight.
 var StaleAllocationAfter = 15 * time.Minute
 
 // rejected reports API errors that AWS returns before performing the request,
@@ -49,6 +50,32 @@ func rejected(err error) bool {
 		return true
 	}
 	return strings.HasPrefix(code, "InvalidIpamPool") || strings.HasPrefix(code, "InvalidPublicIpv4Pool")
+}
+
+// refused is the wider test for a request that is safe to repeat (a launch
+// under its client token, an association of one address with one instance):
+// EC2 answered that it did not carry the request out. That is every client
+// error (HTTP 4xx: limits, permissions, parameters, state) and a refusal for
+// lack of capacity. A timeout, a throttle or a server fault says nothing.
+// Neither does IdempotentParameterMismatch: it reports that an earlier request
+// under the same client token succeeded, so an instance may exist.
+func refused(err error) bool {
+	var api smithy.APIError
+	if !errors.As(err, &api) {
+		return false
+	}
+	code := api.ErrorCode()
+	switch code {
+	case "IdempotentParameterMismatch", "RequestLimitExceeded", "Throttling", "ThrottlingException":
+		return false
+	case "VcpuLimitExceeded", "InstanceLimitExceeded", "Unsupported", "IncorrectInstanceState", "Resource.AlreadyAssociated":
+		return true
+	}
+	if rejected(err) || strings.HasPrefix(code, "Insufficient") || strings.HasSuffix(code, ".NotFound") {
+		return true
+	}
+	var response interface{ HTTPStatusCode() int }
+	return errors.As(err, &response) && response.HTTPStatusCode() >= 400 && response.HTTPStatusCode() < 500
 }
 
 func validIPv4(ip string) bool {
@@ -216,11 +243,14 @@ func ensureAddresses(ctx context.Context, p Plan, c IPAM, r *Record, live map[st
 					return fmt.Errorf("IPAM allocation outcome unknown for %s; reconcile later, no automatic reallocation", t.Name)
 				}
 				report(fmt.Sprintf("no tagged address for %s %s after the allocation attempt; it was not allocated", t.Name, time.Since(n.Address.AttemptedAt).Round(time.Second)))
-				n.Address = nil
 			}
+			previous := n.Address
 			n.Address = &AddressProgress{Phase: "allocating", AttemptedAt: time.Now().UTC()}
 			r.Nodes[t.Name] = n
 			if err := save(); err != nil {
+				// Nothing was requested: the interruption must not record an attempt.
+				n.Address = previous
+				r.Nodes[t.Name] = n
 				return err
 			}
 			tags := []types.Tag{}
@@ -268,18 +298,37 @@ func ensureAddresses(ctx context.Context, p Plan, c IPAM, r *Record, live map[st
 			}
 		}
 		if aws.ToString(a.AssociationId) == "" {
+			// The address is visible and detached. A request still in flight could
+			// attach it at any moment, so an intent is left alone while it is
+			// recent. After that the request did not take effect, and repeating it
+			// is safe: the address goes to the same instance or, attached elsewhere
+			// in the meantime, the request is refused (no reassociation).
 			if n.Address.Phase == "associating" {
-				return fmt.Errorf("association outcome unknown for %s; no automatic reassociation", t.Name)
+				if age := time.Since(n.Address.AttemptedAt); age < StaleAllocationAfter {
+					return fmt.Errorf("association outcome unknown for %s; no reassociation while the request may be in flight, resume after %s", t.Name, (StaleAllocationAfter - age).Round(time.Second))
+				}
+				report(fmt.Sprintf("address for %s still detached %s after the association attempt; associating again", t.Name, time.Since(n.Address.AttemptedAt).Round(time.Second)))
 			}
-			n.Address.Phase = "associating"
+			previous := *n.Address
+			n.Address.Phase, n.Address.AttemptedAt = "associating", time.Now().UTC()
 			r.Nodes[t.Name] = n
 			if err := save(); err != nil {
+				// Nothing was requested: the interruption must not record an attempt.
+				*n.Address = previous
 				return err
 			}
 			report("associating IPAM address for " + t.Name)
 			_, err := c.AssociateAddress(ctx, &ec2.AssociateAddressInput{AllocationId: a.AllocationId, InstanceId: aws.String(n.InstanceID), AllowReassociation: aws.Bool(false)}, func(o *ec2.Options) { o.RetryMaxAttempts = 1 })
 			if err != nil {
-				return fmt.Errorf("associate IPAM address for %s: %w", t.Name, err)
+				if refused(err) {
+					// AWS refused the request without acting on it: still detached.
+					n.Address.Phase = "allocated"
+					if e := save(); e != nil {
+						return errors.Join(err, e)
+					}
+					return fmt.Errorf("associate IPAM address for %s rejected, nothing associated; fix and resume: %w", t.Name, err)
+				}
+				return fmt.Errorf("associate IPAM address for %s (outcome may be uncertain): %w", t.Name, err)
 			}
 			addresses, err = discoverAddresses(ctx, p, c, *r, live)
 			if err != nil {

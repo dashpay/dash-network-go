@@ -128,6 +128,15 @@ func discover(ctx context.Context, p Plan, c EC2, retired *Predecessor) (map[str
 	}
 }
 
+// StaleLaunchAfter bounds how long a launch intent without a visible instance
+// is treated as possibly in flight or not yet listed. Instances are tagged
+// atomically at launch, so an intent whose tagged instance is still invisible
+// long after the attempt started nothing. The launch is then repeated with the
+// same parameters under the same client token: should the first request have
+// completed after all, EC2 answers the repeat with that instance instead of
+// starting a second.
+var StaleLaunchAfter = 15 * time.Minute
+
 func reconcile(p Plan, r *Record, live map[string]types.Instance, waitForVisibility bool) error {
 	for _, t := range p.Targets {
 		node := r.Nodes[t.Name]
@@ -136,6 +145,9 @@ func reconcile(p Plan, r *Record, live map[string]types.Instance, waitForVisibil
 			if waitForVisibility {
 				node.EC2State = "unknown"
 				r.Nodes[t.Name] = node
+				continue
+			}
+			if node.Phase == "launching" && time.Since(node.AttemptedAt) >= StaleLaunchAfter {
 				continue
 			}
 			if node.Phase != "pending" {

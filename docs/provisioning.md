@@ -118,13 +118,29 @@ has no visible instance, resume **does not blindly submit another launch**. Retr
 reconciliation after EC2 propagation. The current runner also waits through
 post-launch visibility lag up to its command deadline.
 
-If a launch-intent checkpoint exists but the request never reached EC2 (or was
-rejected), this conservative first executor remains blocked. It does not assume
-indefinite AWS token retention or use “not found” as proof of non-creation. A
-reviewed reconciliation/repair procedure is needed; automatic reset of an
-unobserved launch is not implemented. Preserve the plan, operation, runner ID,
-AWS request evidence, and account/region while investigating. There is no
-automatic rollback, replacement, or silent target omission.
+What happens to a launch intent depends on what EC2 answered:
+
+- **EC2 refused the request** (a client error such as a vCPU limit, a missing
+  permission or a bad parameter, or no capacity): nothing was launched. The
+  intent is withdrawn at once, the error says "rejected, nothing launched", and
+  the target is `pending` again. Fix the cause and rerun the same plan.
+- **No answer, a throttle, a server fault, or `IdempotentParameterMismatch`**
+  (an earlier request under the same token succeeded): the outcome is unknown and
+  the target stays
+  `launching`. A resume within 15 minutes of the attempt refuses to continue,
+  because the instance may exist and not be listed yet. Instances are tagged
+  atomically at launch, so one that is still invisible after that time was not
+  started. A later resume then repeats the launch with the same parameters under
+  the same client token; had the first request completed after all, EC2 answers
+  the repeat with that instance instead of starting a second one.
+
+The same applies to address association: a refused `AssociateAddress` returns the
+address to `allocated`, and an association whose address is still visibly
+detached 15 minutes after the attempt is requested again (never with
+reassociation allowed). An allocation of unknown outcome is retried only once no
+tagged address has appeared for 15 minutes, as before.
+
+There is no automatic rollback, replacement, or silent target omission.
 
 ### Crashed runner / persistent claim
 
@@ -167,8 +183,9 @@ journal holds under its key proves that network is gone:
   writes, after it has seen **every** journaled instance terminated under this
   plan's ownership tags and client token (or reported absent by its exact ID once
   EC2 purged it) and **every** address absent by its exact allocation ID;
-- every target has a journaled instance ID, and no address is in any state but
-  `released`;
+- every target has a journaled instance ID or was never launched (`pending`:
+  no launch was requested for it, or EC2 refused the request), and no address is
+  in any state but `released`;
 - the record is consistent with its own plan, schema and revision;
 - no runner holds its claim.
 
