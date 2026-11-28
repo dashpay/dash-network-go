@@ -35,7 +35,6 @@ func (r Runner) stage(ctx context.Context, p Plan) error {
 		q.Pins = p.Images[t.Name]
 		q.Operation = p.Operation
 		q.OperationID = p.ID
-		q.Migration = p.Migration
 		jobs <- q
 	}
 	close(jobs)

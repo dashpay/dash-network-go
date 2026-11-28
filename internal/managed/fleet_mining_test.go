@@ -4,13 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/dashpay/dash-network-go/internal/rollout"
 )
 
+// fleetBackend adds the miners' lease to the plain host backend.
 type fleetBackend struct {
 	mu      sync.Mutex
 	base    *backend
@@ -18,17 +20,12 @@ type fleetBackend struct {
 	calls   []Request
 	failure string
 	failed  bool
-	held    int
 }
 
 func (b *fleetBackend) Call(ctx context.Context, q Request) (Observation, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.calls = append(b.calls, q)
-	if q.Action == "admit" && b.held > 0 && len(b.paused) == 2 {
-		b.held--
-		return Observation{}, &workerError{code: "migration-epoch-window", cause: errors.New("exit 1")}
-	}
 	if q.Action == "mining_pause" {
 		b.paused[q.Target.Name] = true
 	}
@@ -52,9 +49,48 @@ func (b *fleetBackend) Call(ctx context.Context, q Request) (Observation, error)
 	}
 	return o, e
 }
+
+// testnetFixture is a testnet fleet and a reviewed upgrade of its Platform
+// images, with every node's Core image as it runs.
+func testnetFixture(t *testing.T) (Plan, Runner, *backend) {
+	s, r, _, b := setup(t)
+	s.Fleet.ChainType, s.Fleet.CoreNetwork = "testnet", "test"
+	for n, o := range s.Nodes {
+		o.Chain.CoreNetwork = "test"
+		o.Chain.PlatformProtocol = 13
+		s.Nodes[n] = o
+		b.nodes[n] = o
+	}
+	s.ID = ""
+	s.ID = hash(s)
+	r.Cloud = &cloud{f: s.Fleet}
+	images := pins(s, "core,drive,tenderdash,dapi", "b")
+	for n := range images {
+		images[n]["core"] = s.Nodes[n].Components["core"].Digests[0]
+	}
+	p, e := Build(s, "upgrade", "core,drive,tenderdash,dapi", "", images, time.Now())
+	if e != nil {
+		t.Fatal(e)
+	}
+	return p, r, b
+}
+
+// readinessFixture binds that plan to a rollout: the kind of plan whose gates
+// poll for readiness from a fixed baseline.
+func readinessFixture(t *testing.T) (Plan, Runner, *backend) {
+	p, r, b := testnetFixture(t)
+	if e := p.WithRollout(rollout.Options{Concurrency: 1}); e != nil {
+		t.Fatal(e)
+	}
+	return p, r, b
+}
+
+var fleetMiners = []string{"miner-1", "miner-2"}
+
+// fleetFixture is the shape of Testnet: 29 validators, all selected, and two
+// unselected miners. The plan binds no rollout yet.
 func fleetFixture(t *testing.T) (Plan, Runner, *fleetBackend) {
-	p, r, b := migrationFixture(t)
-	// Cover the actual requested shape: 29 validators and two unselected miners.
+	p, r, b := testnetFixture(t)
 	for i := 14; i <= 29; i++ {
 		target := clone(p.Snapshot.Fleet.Targets[0])
 		target.Name = fmt.Sprintf("validator-%02d", i)
@@ -73,8 +109,8 @@ func fleetFixture(t *testing.T) (Plan, Runner, *fleetBackend) {
 	for _, target := range p.Snapshot.Fleet.Targets {
 		p.Targets = append(p.Targets, target.Name)
 	}
-	for i := 1; i <= 2; i++ {
-		target := Target{Name: fmt.Sprintf("miner-%d", i), Role: "core", MiningService: "dashd-generate-miner.service", InstanceID: fmt.Sprintf("i-%017x", 100+i), Address: fmt.Sprintf("192.0.2.%d", 100+i), Architecture: "amd64", Containers: map[string]string{"core": "core"}}
+	for i, name := range fleetMiners {
+		target := Target{Name: name, Role: "core", MiningService: "dashd-generate-miner.service", InstanceID: fmt.Sprintf("i-%017x", 101+i), Address: fmt.Sprintf("192.0.2.%d", 101+i), Architecture: "amd64", Containers: map[string]string{"core": "core"}}
 		o := clone(p.Snapshot.Nodes[p.Targets[0]])
 		o.InstanceID = target.InstanceID
 		o.Components = map[string]Container{"core": o.Components["core"]}
@@ -87,12 +123,8 @@ func fleetFixture(t *testing.T) (Plan, Runner, *fleetBackend) {
 	p.Snapshot.ID = ""
 	p.Snapshot.ID = hash(p.Snapshot)
 	p.ID = ""
-	m := *p.Migration
-	m.ReadinessDriven = true
-	m.FleetMiningPause = true
-	m.Miners = []string{"miner-1", "miner-2"}
-	m.Canaries = []string{"validator-02", "validator-04"}
-	if err := p.WithMigration(m); err != nil {
+	p.ID = hash(p)
+	if err := p.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	r.Cloud = &cloud{f: p.Snapshot.Fleet}
@@ -108,93 +140,19 @@ func fleetFixture(t *testing.T) (Plan, Runner, *fleetBackend) {
 	remote.calls = nil
 	return p, r, remote
 }
-func TestFleetSinglePauseAll29BeforeResume(t *testing.T) {
+
+// pausingFixture binds the fleet's plan to a rollout that pauses both miners:
+// the plan a mining lease belongs to.
+func pausingFixture(t *testing.T) (Plan, Runner, *fleetBackend) {
 	p, r, b := fleetFixture(t)
-	var reports []string
-	r.Progress = func(s string) { reports = append(reports, s) }
-	b.held = 2 // Epoch hold after pause must not trigger a resume/re-pause cycle.
-	ctx, c := deadline()
-	defer c()
-	record, err := r.Execute(ctx, p)
-	if err != nil || record.Phase != "complete" || record.MiningPhase != "resumed" {
-		t.Fatal(err, record.Phase, record.MiningPhase)
+	if err := p.WithRollout(rollout.Options{Concurrency: 2, PauseMining: true, Miners: fleetMiners}); err != nil {
+		t.Fatal(err)
 	}
-	var applied []string
-	pauses, resumes, renewals := 0, 0, 0
-	for _, q := range b.calls {
-		switch q.Action {
-		case "mining_pause":
-			pauses++
-			if len(applied) > 0 {
-				t.Fatal("pause between nodes")
-			}
-		case "mining_renew":
-			renewals++
-		case "apply":
-			applied = append(applied, q.Target.Name)
-			if pauses != 2 || resumes != 0 {
-				t.Fatal("node outside fleet pause")
-			}
-		case "mining_resume":
-			resumes++
-			if len(applied) != 29 {
-				t.Fatal("early resume", len(applied))
-			}
-		}
-	}
-	if pauses != 2 || resumes != 2 || renewals < 2 || len(applied) != 29 || !slices.Equal(applied[:2], p.Migration.Canaries) {
-		t.Fatal(pauses, resumes, renewals, applied)
-	}
-	if !slices.Contains(reports, "both architecture canaries verified; miners remain paused") {
-		t.Fatal("canary report missing")
-	}
+	return p, r, b
 }
-func TestFleetFailureRestoresMiningAndStopsFurtherWithdrawals(t *testing.T) {
-	for _, failure := range []string{"mining_pause", "mining_renew", "apply"} {
-		t.Run(failure, func(t *testing.T) {
-			p, r, b := fleetFixture(t)
-			b.failure = failure
-			ctx, c := deadline()
-			defer c()
-			record, err := r.Execute(ctx, p)
-			if err == nil || len(b.paused) > 0 || record.Phase != "interrupted" || record.MiningPhase != "resumed" {
-				t.Fatal(err, record.Phase, record.MiningPhase, b.paused)
-			}
-			apply := 0
-			for _, q := range b.calls {
-				if q.Action == "apply" {
-					apply++
-				}
-			}
-			if apply > 1 {
-				t.Fatal("continued after failure")
-			}
-			// Replaying the reviewed operation reconciles its same node and finishes.
-			b.failure = ""
-			record, err = r.Execute(ctx, p)
-			if err != nil || record.Phase != "complete" {
-				t.Fatal("resume", err, record.Phase)
-			}
-		})
-	}
-}
-func TestFleetPolicyBoundAndCanariesDistinctArchitectures(t *testing.T) {
-	p, _, _ := fleetFixture(t)
-	for _, edit := range []func(*Migration){func(m *Migration) { m.FleetMiningPause = false }, func(m *Migration) { m.Canaries = []string{"validator-01", "validator-02"} }, func(m *Migration) { m.Miners = nil }} {
-		q := clone(p)
-		edit(q.Migration)
-		if q.Validate() == nil {
-			t.Fatal("policy not bound")
-		}
-		q.ID = ""
-		q.ID = hash(q)
-		if q.Validate() == nil {
-			t.Fatal("invalid policy accepted")
-		}
-	}
-}
-func TestFleetPausedHealthStillRequiresPlatformProgress(t *testing.T) {
-	p, r, b := fleetFixture(t)
+
+func TestPausedHealthStillRequiresPlatformProgress(t *testing.T) {
+	p, r, b := pausingFixture(t)
 	r.fleetPaused = true
 	b.base.observe = func(q Request, o *Observation) {
 		o.Chain.CoreHeight = 2000
@@ -210,7 +168,7 @@ func TestFleetPausedHealthStillRequiresPlatformProgress(t *testing.T) {
 }
 
 func TestFleetRenewerCancelsWorkOnFailure(t *testing.T) {
-	p, r, b := fleetFixture(t)
+	p, r, b := pausingFixture(t)
 	b.paused = map[string]bool{"miner-1": true, "miner-2": true}
 	b.failure = "mining_renew"
 	lease := &fleetLease{r: r, p: p}
@@ -224,86 +182,5 @@ func TestFleetRenewerCancelsWorkOnFailure(t *testing.T) {
 	}
 	if err := stop(); err == nil || !strings.Contains(err.Error(), "renewal") {
 		t.Fatal(err)
-	}
-}
-func TestFleetLiveOwnedPauseResumesWithoutMiningCycle(t *testing.T) {
-	p, r, b := fleetFixture(t)
-	m := r.Store.(*memory)
-	m.r.OperationID = p.ID
-	m.r.Phase = "interrupted"
-	m.r.MiningPhase = "paused"
-	m.r.Completed = map[string]bool{}
-	for _, target := range p.Snapshot.Fleet.Targets {
-		m.r.Completed[target.Name] = !p.Selects(target)
-	}
-	b.paused = map[string]bool{"miner-1": true, "miner-2": true}
-	ctx, c := deadline()
-	defer c()
-	record, err := r.Execute(ctx, p)
-	if err != nil || record.Phase != "complete" {
-		t.Fatal(err, record.Phase)
-	}
-	firstApply, firstResume := -1, -1
-	for i, q := range b.calls {
-		if q.Action == "apply" && firstApply < 0 {
-			firstApply = i
-		}
-		if q.Action == "mining_resume" && firstResume < 0 {
-			firstResume = i
-		}
-		if q.Action == "stage" {
-			t.Fatal("re-staged during pause")
-		}
-	}
-	if firstApply < 0 || firstResume < firstApply {
-		t.Fatal("resumed mining before fleet", firstApply, firstResume)
-	}
-}
-func TestFleetFinalResumeReplayDoesNotPauseAgain(t *testing.T) {
-	p, r, b := fleetFixture(t)
-	ctx, c := deadline()
-	defer c()
-	record, err := r.Execute(ctx, p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := r.Store.(*memory)
-	m.r = record
-	m.r.Phase = "interrupted"
-	m.r.MiningPhase = "resuming"
-	b.calls = nil
-	record, err = r.Execute(ctx, p)
-	if err != nil || record.Phase != "complete" {
-		t.Fatal(err, record.Phase)
-	}
-	for _, q := range b.calls {
-		if q.Action == "apply" || q.Action == "mining_pause" {
-			t.Fatal("replayed upgrade after final resume")
-		}
-	}
-}
-func TestFleetFinalProgressStillRequired(t *testing.T) {
-	p, r, b := fleetFixture(t)
-	original := b.base.observe
-	b.base.observe = func(q Request, o *Observation) {
-		original(q, o)
-		if len(b.paused) == 0 && b.failed {
-			o.Chain.CoreHeight = 2000
-			o.Chain.ChainLockHeight = 1999
-		}
-	}
-	r.Progress = func(s string) {
-		if s == "all selected validators verified; resuming owned miners once" {
-			b.mu.Lock()
-			b.failed = true
-			b.mu.Unlock()
-		}
-	}
-	r.Wait = func(context.Context, time.Duration) error { return context.DeadlineExceeded }
-	ctx, c := deadline()
-	defer c()
-	record, err := r.Execute(ctx, p)
-	if err == nil || record.Phase == "complete" || record.MiningPhase != "resumed" || len(b.paused) != 0 {
-		t.Fatal("final progress bypassed", err, record.Phase)
 	}
 }

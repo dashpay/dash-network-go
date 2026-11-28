@@ -12,7 +12,6 @@ import (
 
 func TestRolloutJournaledBatchIsNotWithdrawnFromADegradedFleet(t *testing.T) {
 	p, r, b := fleetFixture(t)
-	p.Migration = nil
 	if err := p.WithRollout(rollout.Options{Concurrency: 2}); err != nil {
 		t.Fatal(err)
 	}
@@ -68,8 +67,7 @@ func TestRolloutJournaledBatchIsNotWithdrawnFromADegradedFleet(t *testing.T) {
 
 func TestReadinessOutlastsAHostItCouldNotObserve(t *testing.T) {
 	for _, round := range []int{1, 2} {
-		p, r, b := migrationFixture(t)
-		p.Migration.ReadinessDriven = true
+		p, r, b := readinessFixture(t)
 		name := p.Snapshot.Fleet.Targets[0].Name
 		seen := 0
 		b.observe = func(q Request, o *Observation) {
@@ -103,7 +101,7 @@ func TestReadinessOutlastsAHostItCouldNotObserve(t *testing.T) {
 
 func TestFleetLeaseAsksAgainWhenABlockLandsBetweenMiners(t *testing.T) {
 	for _, forked := range []bool{false, true} {
-		p, r, b := fleetFixture(t)
+		p, r, b := pausingFixture(t)
 		b.paused = map[string]bool{"miner-1": true, "miner-2": true}
 		landed, calls := false, 0
 		r.Remote = stagingBackend(func(ctx context.Context, q Request) (Observation, error) {
@@ -136,8 +134,7 @@ func TestFleetLeaseAsksAgainWhenABlockLandsBetweenMiners(t *testing.T) {
 
 func TestReadinessWaitsOutDAPILagButStopsOnAFallAcrossAFailedProbe(t *testing.T) {
 	for _, fall := range []bool{false, true} {
-		p, r, b := migrationFixture(t)
-		p.Migration.ReadinessDriven = true
+		p, r, b := readinessFixture(t)
 		name := p.Snapshot.Fleet.Targets[0].Name
 		seen := 0
 		var reached, core int64
@@ -180,7 +177,7 @@ func TestReadinessWaitsOutDAPILagButStopsOnAFallAcrossAFailedProbe(t *testing.T)
 }
 
 func TestFleetLeaseNeedsACheckpointFromEveryMiner(t *testing.T) {
-	p, r, b := fleetFixture(t)
+	p, r, b := pausingFixture(t)
 	b.paused = map[string]bool{"miner-1": true, "miner-2": true}
 	r.Remote = stagingBackend(func(ctx context.Context, q Request) (Observation, error) {
 		o, e := b.Call(ctx, q)
@@ -197,8 +194,7 @@ func TestFleetLeaseNeedsACheckpointFromEveryMiner(t *testing.T) {
 }
 
 func TestReadinessAsksForAgreementOnlyOnceAHeightIsKnown(t *testing.T) {
-	p, r, b := migrationFixture(t)
-	p.Migration.ReadinessDriven = true
+	p, r, b := readinessFixture(t)
 	seen := map[string]int{}
 	b.observe = func(q Request, o *Observation) {
 		if q.Target.Role != "validator" {

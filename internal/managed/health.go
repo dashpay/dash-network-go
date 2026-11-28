@@ -117,6 +117,30 @@ func SameIdentity(old, new Observation, t Target) bool {
 	}
 	return true
 }
+
+// An operation does not set the Platform protocol version; the network does,
+// at an epoch boundary. A host reports the version its Tenderdash started
+// with (node_info is fixed at start), so an activation shows on each validator
+// only when its Tenderdash next restarts: usually when the operation replaces
+// it, while the validators around it still report the version before. An
+// operation therefore accepts, for each validator by itself, the one version
+// after the one it was planned on; never a lower one, a second step, or a
+// step back between two samples. A doctor run without a plan stays exact.
+func samePlannedIdentity(base, first, current Observation, t Target, p *Plan) bool {
+	if p == nil {
+		return SameIdentity(base, current, t)
+	}
+	if planned, a, b := base.Chain.PlatformProtocol, first.Chain.PlatformProtocol, current.Chain.PlatformProtocol; t.Role == "validator" && planned > 0 && b > 0 {
+		// A first sample that could not read Platform (0) says nothing.
+		if a > b || (a > 0 && a < planned) {
+			return false
+		}
+		if b == planned+1 {
+			base.Chain.PlatformProtocol = b
+		}
+	}
+	return SameIdentity(base, current, t)
+}
 func Doctor(ctx context.Context, s Snapshot, remote Backend, window time.Duration, wait func(context.Context, time.Duration) error) (Health, error) {
 	return doctor(ctx, s, remote, window, wait, nil)
 }
@@ -193,18 +217,12 @@ func assessHealthProgress(s, first, second Snapshot, plan *Plan, label string, p
 		if t.Containers["core"] != "" && (b.Chain.CoreHeight < a.Chain.CoreHeight || (coreProgress && b.Chain.CoreHeight == a.Chain.CoreHeight) || b.Chain.ChainLockHeight < a.Chain.ChainLockHeight) {
 			h.Problems = append(h.Problems, t.Name+": Core not advancing")
 		}
-		if coreProgress && plan != nil && plan.Migration != nil && plan.Migration.ReadinessDriven && t.Containers["core"] != "" && b.Chain.ChainLockHeight <= a.Chain.ChainLockHeight {
-			h.Problems = append(h.Problems, t.Name+": ChainLock not advancing")
-		}
 		if t.Role == "validator" {
 			if b.Chain.PlatformHeight < a.Chain.PlatformHeight || (progress && b.Chain.PlatformHeight == a.Chain.PlatformHeight) || b.Chain.DAPIHeight < a.Chain.DAPIHeight {
 				h.Problems = append(h.Problems, t.Name+": Platform not advancing")
 			} else if b.Chain.DAPIHeight > b.Chain.PlatformHeight+5 || b.Chain.DAPIHeight+5 < b.Chain.PlatformHeight {
 				// Not ready, but not a regression: DAPI can still catch up.
 				h.Problems = append(h.Problems, t.Name+": DAPI height apart from Platform")
-			}
-			if plan != nil && plan.Migration != nil && plan.Migration.ReadinessDriven && b.Chain.PosePenalty > s.Nodes[t.Name].Chain.PosePenalty {
-				h.Problems = append(h.Problems, t.Name+": PoSe penalty increased")
 			}
 			// Only two blocks that differ at the same height show a fork, and
 			// that puts every validator in doubt. A validator that reports no

@@ -92,11 +92,10 @@ func TestRolloutAdmissionExcludesEntireBatch(t *testing.T) {
 	}
 }
 
-func TestRolloutMiningCleanupAndNoConfigMigration(t *testing.T) {
+func TestRolloutMiningCleanupAndLeasePolicyOnMiningCallsOnly(t *testing.T) {
 	for _, failure := range []string{"", "mining_pause", "apply"} {
 		t.Run(failure, func(t *testing.T) {
 			p, r, b := fleetFixture(t)
-			p.Migration = nil
 			if err := p.WithRollout(rollout.Options{Concurrency: 2, PauseMining: true, Miners: []string{"miner-1", "miner-2"}}); err != nil {
 				t.Fatal(err)
 			}
@@ -117,7 +116,7 @@ func TestRolloutMiningCleanupAndNoConfigMigration(t *testing.T) {
 				case "apply":
 					applies++
 					if q.Migration != nil || pauses != 2 || resumes != 0 {
-						t.Fatal("upgrade escaped owned pause or opted into config migration")
+						t.Fatal("upgrade escaped owned pause, or a replacement carried the lease policy")
 					}
 				}
 			}
@@ -180,7 +179,6 @@ func TestRolloutDoesNotScanUnrelatedNodesOrWaitFixedWindows(t *testing.T) {
 
 func TestRolloutCancellationRestoresMining(t *testing.T) {
 	p, r, b := fleetFixture(t)
-	p.Migration = nil
 	if e := p.WithRollout(rollout.Options{Concurrency: 2, PauseMining: true, Miners: []string{"miner-1", "miner-2"}}); e != nil {
 		t.Fatal(e)
 	}

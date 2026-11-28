@@ -160,6 +160,11 @@ type Chain struct {
 	DAPIHeight         int64            `json:"dapiHeight"`
 	DAPIHealthy        bool             `json:"dapiHealthy"`
 }
+
+// MigrationReceipt was a host's proof of the retired legacy testnet v5
+// migration. No worker reports one any more and nothing reads it. The field
+// stays in Observation so that snapshots and plans stored while hosts still
+// reported one decode, and hash, as they did.
 type MigrationReceipt struct {
 	OperationID string `json:"operationId"`
 	Before      string `json:"before"`
@@ -266,6 +271,11 @@ func validPin(pin string) bool {
 	return e == nil && strings.HasPrefix(d.DigestStr(), "sha256:") && digestRE.MatchString(strings.TrimPrefix(d.DigestStr(), "sha256:"))
 }
 
+// Migration is the wire shape of the miner lease policy (miningPolicy): kind,
+// readinessDriven, miners and fleetMiningPause are what the host worker reads.
+// As a plan's own field it was the legacy testnet v5 migration, which is
+// retired: such a plan still decodes, with every field it was stored with, and
+// Validate refuses it by name.
 type Migration struct {
 	Kind             string    `json:"kind"`
 	EpochStart       time.Time `json:"epochStart"`
@@ -329,17 +339,36 @@ func Build(s Snapshot, operation, scope, previous string, images Images, now tim
 	return p, p.Validate()
 }
 
-// A plan made by the previous executor stays valid under this one. The two
-// recipes differ only in accepting Tenderdash's own restart during a Core
-// replacement, and an operation that check stopped must resume under the plan
-// it journaled. Both digests are pinned, so the allowance ends with this recipe.
+// A plan made by the previous executor stays valid under this one, so that
+// plans reviewed before the engine was switched can still be run, and an
+// operation interrupted before the switch resumes under the plan it journaled.
+//
+// For such a plan the two recipes do the same thing: observe, enroll, stage
+// and apply send Docker the same requests and write the same operation.json.
+// This recipe differs in what it no longer does and in the miner lease:
+//   - The legacy testnet v5 file migration is gone, with the "admit" action
+//     only it used. An observation no longer reads the host's operation
+//     record, so a record that migration left no longer fails it; a request
+//     for the migration, and an apply over a migration left unfinished, are
+//     refused by name.
+//   - A mining pause arms its watchdog before it is recorded, and a pause
+//     past its lease is restored the way its watchdog would have.
+//
+// Both digests are pinned, so the allowance ends with this recipe.
 func recipeAccepted(digest string) bool {
 	return digest == RecipeDigest() ||
-		(digest == "c699cb84115ba5008933d5e816e1e64dce71317b0ada10785d73d4791e3fe639" &&
-			RecipeDigest() == "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308")
+		(digest == "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308" &&
+			RecipeDigest() == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d")
 }
 
+var errMigrationRetired = errors.New("this plan carries the legacy-testnet-v5 migration, which is retired: no engine can run or resume it; make a plan without it")
+
 func (p Plan) Validate() error {
+	// Said first and by name: such a plan otherwise fails on its recipe, which
+	// reads as a plan someone altered.
+	if p.Migration != nil {
+		return errMigrationRetired
+	}
 	if err := p.validateRollout(); err != nil {
 		return err
 	}
@@ -389,5 +418,5 @@ func (p Plan) Validate() error {
 	if len(p.Images) != len(p.Snapshot.Fleet.Targets) || count == 0 {
 		return errors.New("image selection lost target or selects nothing")
 	}
-	return p.validateMigration()
+	return nil
 }
