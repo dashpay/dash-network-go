@@ -192,6 +192,7 @@ def backup_package(root):
 
 
 DOCKER_SOCKET = '/var/run/docker.sock'
+UNITS = Path('/etc/systemd/system')
 
 
 def docker_create(name, body):
@@ -222,12 +223,57 @@ def restart_policy(c):
     return restart
 
 
+def helper_shape(c):
+    """What of a container, beside its image and Config, makes it the helper:
+    restart policy, what it mounts, and the networks it is attached to.
+
+    Only fields Docker reports back as it was given them, or derives from them
+    alike for the original and for a copy: the bind strings and mount specs of
+    HostConfig, the network mode and network names, and each mount's type,
+    target and writability, with the source of a bind (the source of a volume
+    is a name Docker may invent anew for an anonymous one)."""
+    host = c.get('HostConfig') or {}
+    return {
+        'restart': restart_policy(c),
+        'binds': sorted(host.get('Binds') or []),
+        'mountSpecs': host.get('Mounts') or [],
+        'networkMode': host.get('NetworkMode') or '',
+        'networks': sorted(((c.get('NetworkSettings') or {}).get('Networks') or {})),
+        'mounts': sorted([m.get('Type') or '', m.get('Destination') or '', bool(m.get('RW')), (m.get('Source') or '') if m.get('Type') == 'bind' else '']
+                         for m in c.get('Mounts') or []),
+    }
+
+
+def created_by_us(c, saved, journal):
+    """Is c the result of the create this journal says was in flight?
+
+    A rollback that died between its create and the record of the new ID left
+    a helper with an ID nobody wrote down. It is taken for ours only on our own
+    journaled intent, and only if the host shows nothing against it: the exact
+    image, the saved Config (Docker records the image as the create named it,
+    here by ID, where the original was created by reference), the same shape,
+    and a creation time not before the intent. Every doubt refuses."""
+    try:
+        if journal.get('creating') is not True:
+            return False
+        config, ours = dict(c['Config']), dict(saved['Config'])
+        named, reference = config.pop('Image', None), ours.pop('Image', None)
+        created = datetime.datetime.strptime(c['Created'][:19], '%Y-%m-%dT%H:%M:%S').replace(tzinfo=datetime.timezone.utc).timestamp()
+        return (c['Image'] == saved['Image'] and named in [saved['Image'], reference] and config == ours
+                and helper_shape(c) == helper_shape(saved) and created >= int(journal['at']))
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
 def restore_helper(saved, root):
     """Recreate only the retired helper, via the Docker API (no secret argv)."""
     name = saved['Name'].lstrip('/')
     existing = {c['Name'].lstrip('/'): c for c in containers()}
     journal = root / 'helper-restored.json'
     if name not in existing:
+        # Intent first: should this die before the new ID is written down, the
+        # next attempt knows a create of ours was in flight, and since when.
+        atomic(journal, {'creating': True, 'at': int(datetime.datetime.now(datetime.timezone.utc).timestamp())})
         body = dict(saved['Config'])
         body['Image'] = saved['Image']  # Exact local image ID, never a moved tag.
         body['HostConfig'] = saved['HostConfig']
@@ -237,11 +283,14 @@ def restore_helper(saved, root):
         }}
         atomic(journal, {'id': docker_create(name, body)})
     else:
-        # The original, the container an earlier rollback attempt recreated, or
-        # (that attempt died before its journal) one of the same definition.
+        # The original, the container an earlier rollback attempt recreated and
+        # wrote down, or the result of a create that attempt journaled as
+        # begun. Without that journal, anything but the original is foreign.
         c = existing[name]
-        restored = json.loads(journal.read_text())['id'] if journal.exists() else None
-        require(c['Id'] in [saved['Id'], restored] or (c['Image'] == saved['Image'] and c['Config'] == saved['Config']), 'helper-replaced-externally')
+        record = json.loads(journal.read_text()) if journal.exists() else {}
+        if c['Id'] not in [saved['Id'], record.get('id')]:
+            require(created_by_us(c, saved, record), 'helper-replaced-externally')
+            atomic(journal, {'id': c['Id']})
     run(['docker', 'update', '--restart=' + restart_policy(saved), name])
     if saved['State']['Running']:
         run(['docker', 'start', name])
@@ -251,7 +300,12 @@ def quiesce(t, plan):
     """Stop every writer of the served certificate: timer, service, ACME client."""
     unit = 'dashnet-' + t['name'] + '-tls'
     run(['systemctl', 'daemon-reload'])
-    for args in [['disable', '--now', unit + '.timer'], ['stop', unit + '.service']]:
+    # "disable" needs the unit file and fails (exit 1) without it. Both callers
+    # run after the adoption wrote both files, so a missing one was removed by
+    # hand: there is then nothing to disable, but a unit systemd still holds
+    # from before is stopped all the same. No failure is taken for that case.
+    timer = ['disable', '--now'] if (UNITS / (unit + '.timer')).exists() else ['stop']
+    for args in [timer + [unit + '.timer'], ['stop', unit + '.service']]:
         # Exit 5: systemd never loaded the unit, so nothing of it runs.
         p = subprocess.run(['systemctl'] + args, capture_output=True, timeout=120)
         require(p.returncode in [0, 5], 'command-failed')
@@ -374,7 +428,7 @@ def apply(q, root):
         service = '[Unit]\nDescription=Renew DAPI seed hostname and IP TLS\nAfter=docker.service network-online.target\nRequires=docker.service\n[Service]\nType=oneshot\nUMask=0077\nExecStart=/usr/bin/python3 ' + str(root / 'renew.py') + ' ' + str(root) + '\nTimeoutStartSec=12min\n'
         timer = '[Unit]\nDescription=Verify and renew DAPI seed TLS\n[Timer]\nOnBootSec=5min\nOnUnitActiveSec=1h\nRandomizedDelaySec=5min\n[Install]\nWantedBy=timers.target\n'
         for ext, text in [('service', service), ('timer', timer)]:
-            p = Path('/etc/systemd/system') / (unit + '.' + ext)
+            p = UNITS / (unit + '.' + ext)
             require(not p.exists(), 'renewal-unit-already-exists')
             atomic(p, text.encode(), raw=True)
             p.chmod(0o644)
