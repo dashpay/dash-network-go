@@ -277,7 +277,20 @@ the node's public IP. `--gateway-tls letsencrypt-staging` uses the staging CA;
 ## Interruption, stop and resume
 
 On a normal failure/cancellation, the shared journal retains the stage/error and
-releases the controller claim. SSH disconnection may leave host work running;
+releases the controller claim. A journal write that fails does not cost that
+record: a revision counts only once its write is stored, so the interruption is
+still written when the journal answers again.
+
+`deploy` or `stop` on a network that is `network-ready` or `stopped` first asks
+the read-only preflight questions (the exact hosts are live, every host answers
+the inspection). If that fails, the record is left exactly as it was: a ready
+network stays `network-ready`, which an upgrade requires.
+
+While a host command runs, the controller asks the SSH server for a keepalive
+reply every 30 seconds and ends a connection that leaves one unanswered for two
+minutes ("SSH peer stopped answering"), instead of waiting out the command's
+deadline. A slow command on a live host is not affected. SSH disconnection may
+leave host work running;
 the host lock then refuses overlapping requests. An abruptly killed controller
 can leave its non-expiring shared claim. Inspect the printed runner ID and follow
 [the stopped-runner unlock procedure](provisioning.md) only after proving the old

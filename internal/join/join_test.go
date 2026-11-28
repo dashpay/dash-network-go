@@ -32,6 +32,28 @@ func (f *backend) Call(_ context.Context, q node.Request) (node.Observation, err
 	}
 	return node.Observation{InstanceID: q.Target.InstanceID, PlanID: q.Context.PlanID, Action: q.Action, Core: c}, nil
 }
+
+// A checkpoint that the journal refuses must not cost the interruption record.
+func TestFailedCheckpointStillRecordsTheJoinInterruption(t *testing.T) {
+	p, r, s, _ := setup(t)
+	saves := 0
+	s.failSave = func(provision.Record) error {
+		if saves++; saves == 2 {
+			return errors.New("journal unavailable")
+		}
+		return nil
+	}
+	if _, e := run(t, p, r); e == nil || saves < 3 {
+		t.Fatal("expected the checkpoint failure and a later interruption write", e, saves)
+	}
+	if s.record.Join == nil || s.record.Join.Phase != "interrupted" || !strings.Contains(s.record.LastError, "journal unavailable") || s.owner != "" {
+		t.Fatalf("interruption lost: %+v, error %q", s.record.Join, s.record.LastError)
+	}
+	s.failSave = nil
+	if v, e := run(t, p, r); e != nil || v.Join.Phase != "joined" {
+		t.Fatal("resume after a failed checkpoint", e)
+	}
+}
 func setup(t *testing.T) (Plan, Runner, *memoryStore, *backend) {
 	t.Helper()
 	n := testutil.ProvisionNetwork(t)

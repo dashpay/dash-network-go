@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ type addressCloud struct {
 	addresses                                     []types.Address
 	allocations, associations                     int
 	allocateBefore, allocateAfter, associateAfter func() error
+	associateBefore                               func() error
 	poolHook                                      func(*types.IpamPool)
 	releases                                      int
 	releaseAfter                                  func() error
@@ -109,6 +111,11 @@ func (c *addressCloud) AssociateAddress(_ context.Context, in *ec2.AssociateAddr
 		return nil, errors.New("unsafe association")
 	}
 	c.associations++
+	if c.associateBefore != nil {
+		if err := c.associateBefore(); err != nil {
+			return nil, err
+		}
+	}
 	for i := range c.addresses {
 		a := &c.addresses[i]
 		if aws.ToString(a.AllocationId) != aws.ToString(in.AllocationId) {
@@ -365,10 +372,13 @@ func TestIPAMReleaseAfterTombstonesExpire(t *testing.T) {
 			purged := aws.ToString(c.Instances[1].InstanceId)
 			c.Instances = c.Instances[:1]
 			c.Describe = func(in *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+				// EC2 refuses the whole read when it no longer knows one of the
+				// IDs, however many others it was asked for.
+				if answer == "not-found" && slices.Contains(in.InstanceIds, purged) {
+					return nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound", Message: "does not exist"}
+				}
 				if len(in.InstanceIds) == 1 && in.InstanceIds[0] == purged {
 					switch answer {
-					case "not-found":
-						return nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound", Message: "does not exist"}
 					case "denied":
 						return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation", Message: "denied"}
 					case "other-instance":

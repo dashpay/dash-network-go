@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 	"github.com/dashpay/dash-network-go/internal/provision"
 	"github.com/dashpay/dash-network-go/internal/transport"
@@ -56,6 +57,12 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud provisio
 		return result, fmt.Errorf("claim bootstrap: %w", err)
 	}
 	changed := false
+	// A revision counts only once its write is stored: see package checkpoint.
+	var journal checkpoint.Sequence
+	write := func(ctx context.Context) error {
+		r.UpdatedAt = time.Now().UTC()
+		return journal.Save(&r.Revision, func() error { return store.Save(ctx, r, owner) })
+	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -65,9 +72,7 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud provisio
 			if len(r.LastError) > 4096 {
 				r.LastError = r.LastError[:4096]
 			}
-			r.UpdatedAt = time.Now().UTC()
-			r.Revision++
-			if saveErr := store.Save(cleanup, r, owner); saveErr != nil {
+			if saveErr := write(cleanup); saveErr != nil {
 				err = errors.Join(err, fmt.Errorf("save bootstrap interruption: %w", saveErr))
 			}
 		}
@@ -98,7 +103,7 @@ func Execute(ctx context.Context, p Plan, identity inventory.STS, cloud provisio
 	r.CLIVersion = version
 	r.LastError = ""
 	changed = true
-	save := func() error { r.UpdatedAt = time.Now().UTC(); r.Revision++; return store.Save(ctx, r, owner) }
+	save := func() error { return write(ctx) }
 	report := func(s string) {
 		if progress != nil {
 			progress(s)

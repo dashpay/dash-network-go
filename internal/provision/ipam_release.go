@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/smithy-go"
+	"github.com/dashpay/dash-network-go/internal/checkpoint"
 	"github.com/dashpay/dash-network-go/internal/inventory"
 )
 
@@ -83,10 +85,133 @@ func verifyInstancePurged(ctx context.Context, cloud EC2, id string) error {
 	return nil
 }
 
+func instanceNotFound(err error) bool {
+	var apiErr smithy.APIError
+	return errors.As(err, &apiErr) && apiErr.ErrorCode() == "InvalidInstanceID.NotFound"
+}
+
+// describeJournaled reads the journaled instances by their exact IDs. EC2
+// refuses the whole read once it no longer knows one of them
+// (InvalidInstanceID.NotFound), so each is then asked for alone: an unknown ID
+// is a purged instance, and every other one still has to prove itself.
+func describeJournaled(ctx context.Context, cloud EC2, p Plan, ids []string) (map[string]types.Instance, map[string]bool, error) {
+	live, purged := map[string]types.Instance{}, map[string]bool{}
+	read := func(ids []string) error {
+		out, err := cloud.DescribeInstances(ctx, &ec2.DescribeInstancesInput{InstanceIds: ids})
+		if err != nil {
+			return err
+		}
+		if out == nil || aws.ToString(out.NextToken) != "" {
+			return errors.New("incomplete instance cleanup readback")
+		}
+		for _, reservation := range out.Reservations {
+			if aws.ToString(reservation.OwnerId) != p.Network.AWS.AccountID {
+				return errors.New("cleanup account mismatch")
+			}
+			for _, i := range reservation.Instances {
+				id := aws.ToString(i.InstanceId)
+				if !slices.Contains(ids, id) {
+					continue // Only an instance that was asked for is evidence.
+				}
+				if _, ok := live[id]; ok {
+					return errors.New("duplicate cleanup instance")
+				}
+				live[id] = i
+			}
+		}
+		return nil
+	}
+	if len(ids) == 0 {
+		return live, purged, nil
+	}
+	err := read(ids)
+	if !instanceNotFound(err) {
+		return live, purged, err
+	}
+	for _, id := range ids {
+		if err = read([]string{id}); instanceNotFound(err) {
+			purged[id] = true
+		} else if err != nil {
+			return nil, nil, err
+		}
+	}
+	return live, purged, nil
+}
+
+// terminatedOriginal accepts only the instance this plan launched for the
+// target, terminated.
+func terminatedOriginal(p Plan, t Target, i types.Instance) error {
+	if i.State == nil || i.State.Name != types.InstanceStateNameTerminated || aws.ToString(i.ClientToken) != p.Token(t) {
+		return fmt.Errorf("%s is not the terminated original instance", t.Name)
+	}
+	tags := map[string]string{}
+	for _, tag := range i.Tags {
+		key := aws.ToString(tag.Key)
+		if _, dup := tags[key]; dup {
+			return errors.New("duplicate instance ownership tag")
+		}
+		tags[key] = aws.ToString(tag.Value)
+	}
+	for k, v := range p.Tags(t) {
+		if tags[k] != v {
+			return fmt.Errorf("%s cleanup ownership mismatch", t.Name)
+		}
+	}
+	return nil
+}
+
+// launchOutcome resolves a launch intent that has no journaled instance: the
+// request may have started one whose answer was lost. Every launch tags its
+// instance atomically, so the target is asked for by those tags. It returns the
+// terminated original, held to what a journaled one must prove, or "" when
+// nothing was started; any other instance is refused. Nothing visible means
+// nothing was started only once the attempt is old enough to have been listed
+// (StaleLaunchAfter).
+func launchOutcome(ctx context.Context, cloud EC2, p Plan, t Target, n NodeProgress, retired *Predecessor) (string, error) {
+	out, err := cloud.DescribeInstances(ctx, &ec2.DescribeInstancesInput{Filters: []types.Filter{
+		{Name: aws.String("tag:" + p.Network.AWS.NetworkTagKey), Values: []string{p.Network.Metadata.Name}},
+		{Name: aws.String("tag:dashnet:node"), Values: []string{t.Name}},
+	}})
+	if err != nil {
+		return "", fmt.Errorf("resolve launch of %s: %w", t.Name, err)
+	}
+	if out == nil || aws.ToString(out.NextToken) != "" {
+		return "", fmt.Errorf("incomplete readback for launch of %s", t.Name)
+	}
+	id := ""
+	for _, reservation := range out.Reservations {
+		if aws.ToString(reservation.OwnerId) != p.Network.AWS.AccountID {
+			return "", errors.New("cleanup account mismatch")
+		}
+		for _, i := range reservation.Instances {
+			tagged := func(key, value string) bool {
+				return slices.ContainsFunc(i.Tags, func(tag types.Tag) bool { return aws.ToString(tag.Key) == key && aws.ToString(tag.Value) == value })
+			}
+			// Only this target's instances were asked for. As in discover, the
+			// retired predecessor's own terminated instances are not this plan's.
+			if !tagged("dashnet:node", t.Name) || (retired != nil && i.State != nil && i.State.Name == types.InstanceStateNameTerminated && slices.Contains(retired.Instances, aws.ToString(i.InstanceId)) && tagged("dashnet:plan", retired.PlanID)) {
+				continue
+			}
+			if err = terminatedOriginal(p, t, i); err != nil {
+				return "", err
+			}
+			if id != "" || aws.ToString(i.InstanceId) == "" {
+				return "", fmt.Errorf("missing or duplicate instance identity for %s", t.Name)
+			}
+			id = aws.ToString(i.InstanceId)
+		}
+	}
+	if age := time.Since(n.AttemptedAt); id == "" && age < StaleLaunchAfter {
+		return "", fmt.Errorf("%s has a launch attempt with no visible instance yet; its outcome is unknown, retry cleanup after %s", t.Name, (StaleLaunchAfter - age).Round(time.Second))
+	}
+	return id, nil
+}
+
 // ReleaseAddresses never terminates or disassociates. Every original instance
 // must be visible as terminated and owned by this plan, or (once EC2 has purged
-// its record) reported absent by its exact journaled ID; every EIP must already
-// be detached. A delete can therefore resume after the tombstones expire.
+// its record) reported absent by its exact journaled ID; a target that was
+// never launched has none. Every EIP must already be detached. A delete can
+// therefore resume after the tombstones expire.
 func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud EC2, store Store, owner string) (result Record, err error) {
 	if err = p.Validate(); err != nil {
 		return
@@ -108,15 +233,19 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 	if err != nil {
 		return result, err
 	}
+	// A revision counts only once its write is stored: see package checkpoint.
+	var journal checkpoint.Sequence
+	write := func(ctx context.Context) error {
+		r.UpdatedAt = time.Now().UTC()
+		return journal.Save(&r.Revision, func() error { return store.Save(ctx, r, owner) })
+	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err != nil && r.ValidateAddressCleanup(p) == nil && r.Phase != "addresses-released" {
 			r.Phase = "interrupted"
 			r.LastError = err.Error()
-			r.UpdatedAt = time.Now().UTC()
-			r.Revision++
-			if e := store.Save(cleanup, r, owner); e != nil {
+			if e := write(cleanup); e != nil {
 				err = errors.Join(err, e)
 			}
 		}
@@ -132,38 +261,48 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 		return
 	}
 	r.LastRunner = owner
-	save := func() error { r.Revision++; r.UpdatedAt = time.Now().UTC(); return store.Save(ctx, r, owner) }
+	save := func() error { return write(ctx) }
 	ids := []string{}
+	unlaunched, resolved := map[string]bool{}, false
 	for _, t := range p.Targets {
 		n := r.Nodes[t.Name]
-		if n.Phase != "present" || n.InstanceID == "" {
+		if n.Phase == "launching" {
+			// An interrupted launch is resolved here, in the journal, to the
+			// instance it started or to none: provisioning cannot resume once
+			// the fleet is being deleted.
+			var id string
+			if id, err = launchOutcome(ctx, cloud, p, t, n, r.Predecessor); err != nil {
+				return result, err
+			}
+			if id == "" {
+				n = NodeProgress{Phase: "pending", EC2State: "unknown"}
+			} else {
+				n.InstanceID, n.Phase, n.EC2State, n.ObservedAt = id, "present", string(types.InstanceStateNameTerminated), time.Now().UTC()
+			}
+			r.Nodes[t.Name], resolved = n, true
+		}
+		switch {
+		case n.Phase == "present" && n.InstanceID != "":
+			ids = append(ids, n.InstanceID)
+		case n.Phase == "pending":
+			// No launch was requested for it, or the request started nothing:
+			// it has no instance and no address.
+			unlaunched[t.Name] = true
+		default:
 			return result, fmt.Errorf("%s has unresolved instance identity; reconcile before cleanup", t.Name)
 		}
-		ids = append(ids, n.InstanceID)
 	}
-	out, err := cloud.DescribeInstances(ctx, &ec2.DescribeInstancesInput{InstanceIds: ids})
+	if resolved {
+		if err = save(); err != nil {
+			return
+		}
+	}
+	live, purged, err := describeJournaled(ctx, cloud, p, ids)
 	if err != nil {
 		return result, err
 	}
-	if out == nil || aws.ToString(out.NextToken) != "" {
-		return result, errors.New("incomplete instance cleanup readback")
-	}
-	live := map[string]types.Instance{}
-	for _, reservation := range out.Reservations {
-		if aws.ToString(reservation.OwnerId) != p.Network.AWS.AccountID {
-			return result, errors.New("cleanup account mismatch")
-		}
-		for _, i := range reservation.Instances {
-			id := aws.ToString(i.InstanceId)
-			if _, ok := live[id]; ok {
-				return result, errors.New("duplicate cleanup instance")
-			}
-			live[id] = i
-		}
-	}
-	purged := map[string]bool{}
 	for _, id := range ids {
-		if _, ok := live[id]; ok {
+		if _, ok := live[id]; ok || purged[id] {
 			continue
 		}
 		if err = verifyInstancePurged(ctx, cloud, id); err != nil {
@@ -172,25 +311,15 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 		purged[id] = true
 	}
 	for _, t := range p.Targets {
-		if purged[r.Nodes[t.Name].InstanceID] {
+		if unlaunched[t.Name] || purged[r.Nodes[t.Name].InstanceID] {
 			continue
 		}
 		i, ok := live[r.Nodes[t.Name].InstanceID]
-		if !ok || i.State == nil || i.State.Name != types.InstanceStateNameTerminated || aws.ToString(i.ClientToken) != p.Token(t) {
+		if !ok {
 			return result, fmt.Errorf("%s is not the terminated original instance", t.Name)
 		}
-		tags := map[string]string{}
-		for _, tag := range i.Tags {
-			key := aws.ToString(tag.Key)
-			if _, dup := tags[key]; dup {
-				return result, errors.New("duplicate instance ownership tag")
-			}
-			tags[key] = aws.ToString(tag.Value)
-		}
-		for k, v := range p.Tags(t) {
-			if tags[k] != v {
-				return result, fmt.Errorf("%s cleanup ownership mismatch", t.Name)
-			}
+		if err = terminatedOriginal(p, t, i); err != nil {
+			return result, err
 		}
 	}
 	// Check every EIP's full identity/ownership and detachment before releasing any.
@@ -216,9 +345,21 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 	if err != nil {
 		return result, err
 	}
+	unallocated := map[string]bool{}
 	for _, t := range p.Targets {
 		n := r.Nodes[t.Name]
 		a, found := addresses[t.Name]
+		// The rule provisioning applies to its own intent: addresses are tagged
+		// atomically at creation, so an allocation intent whose tagged address is
+		// still invisible long after the attempt never allocated. There is then
+		// nothing to release, and no absence of a real address is inferred.
+		if !found && n.Address != nil && n.Address.Phase == "allocating" {
+			if age := time.Since(n.Address.AttemptedAt); age < StaleAllocationAfter {
+				return result, fmt.Errorf("IPAM allocation outcome unknown for %s; no release inferred, retry cleanup after %s", t.Name, (StaleAllocationAfter - age).Round(time.Second))
+			}
+			unallocated[t.Name] = true
+			continue
+		}
 		if !found && n.Address != nil && n.Address.Phase != "releasing" && n.Address.Phase != "released" {
 			return result, fmt.Errorf("unresolved address on %s; no release inferred", t.Name)
 		}
@@ -241,6 +382,15 @@ func ReleaseAddresses(ctx context.Context, p Plan, identity inventory.STS, cloud
 		n := r.Nodes[t.Name]
 		a, found := addresses[t.Name]
 		if n.Address == nil {
+			continue
+		}
+		if unallocated[t.Name] {
+			// Withdraw the intent: this target never had an address.
+			n.Address = nil
+			r.Nodes[t.Name] = n
+			if err = save(); err != nil {
+				return
+			}
 			continue
 		}
 		if found {

@@ -66,9 +66,23 @@ or terminate instances, detach addresses, delete disks, or delete the journal.
 EC2 purges a terminated instance's record about an hour after termination. An
 instance whose record is gone qualifies only when AWS reports its exact journaled
 ID absent (an empty exact read, or `InvalidInstanceID.NotFound`; instance IDs are
-never reused); a failed read or any other answer fails closed. A cleanup that
-stopped before releasing therefore stays resumable. Stopped instances do not
-qualify. It will never release an address from a still-running server.
+never reused); a failed read or any other answer fails closed. EC2 refuses a read
+of several IDs as a whole once it no longer knows one of them, so the command
+then asks for each ID alone. A cleanup that stopped before releasing therefore
+stays resumable. Stopped instances do not qualify. It will never release an
+address from a still-running server.
+
+A fleet whose provisioning never finished can be retired too:
+
+- A target that is still `pending` was never launched and has neither instance
+  nor address.
+- A target left `launching` (the launch was not answered) is resolved by asking
+  EC2 for that target's tags. The terminated original, checked like any journaled
+  instance, is recorded; a running or foreign instance is refused; nothing
+  visible counts as "never started" only once the attempt is 15 minutes old.
+- An address left `allocating` with no tagged address 15 minutes after the
+  attempt was never allocated; the intent is withdrawn and nothing is released
+  for it. Before that, cleanup refuses and names the remaining wait.
 
 Address retirement uses an existing-journal-only store and validates the immutable
 compute plan, journal schema/revision/timestamps, target identities and address

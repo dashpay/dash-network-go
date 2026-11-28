@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -434,10 +435,13 @@ func TestAddressCleanupLegacyWalletWithPurgedTombstones(t *testing.T) {
 			purged := aws.ToString(c.Instances[13].InstanceId)
 			c.Instances = c.Instances[:13]
 			c.Describe = func(in *ec2.DescribeInstancesInput) (*ec2.DescribeInstancesOutput, error) {
+				// EC2 refuses the whole read when it no longer knows one of the
+				// IDs, however many others it was asked for.
+				if response == "not-found" && slices.Contains(in.InstanceIds, purged) {
+					return nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"}
+				}
 				if len(in.InstanceIds) == 1 && in.InstanceIds[0] == purged {
 					switch response {
-					case "not-found":
-						return nil, &smithy.GenericAPIError{Code: "InvalidInstanceID.NotFound"}
 					case "denied":
 						return nil, &smithy.GenericAPIError{Code: "UnauthorizedOperation"}
 					case "other-instance":
@@ -446,7 +450,14 @@ func TestAddressCleanupLegacyWalletWithPurgedTombstones(t *testing.T) {
 						return &ec2.DescribeInstancesOutput{}, nil
 					}
 				}
-				return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{OwnerId: aws.String(p.Network.AWS.AccountID), Instances: c.Instances}}}, nil
+				// By exact ID, as EC2 answers.
+				found := []ec2types.Instance{}
+				for _, i := range c.Instances {
+					if slices.Contains(in.InstanceIds, aws.ToString(i.InstanceId)) {
+						found = append(found, i)
+					}
+				}
+				return &ec2.DescribeInstancesOutput{Reservations: []ec2types.Reservation{{OwnerId: aws.String(p.Network.AWS.AccountID), Instances: found}}}, nil
 			}
 			r, err := provision.ReleaseAddresses(context.Background(), p, testutil.Identity{Account: p.Network.AWS.AccountID}, c, d.AddressCleanup(), "cleanup")
 			if response == "empty" || response == "not-found" {
