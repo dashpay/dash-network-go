@@ -322,6 +322,57 @@ class CoreUpgradeTests(unittest.TestCase):
             u.execute()
             self.assertFalse(any(x[0] in ['stop', 'start'] or 'up' in x for x in u.commands[before:]), 'a finished node is only verified')
 
+    def test_a_tor_left_behind_by_an_interrupted_replacement_is_converged_on_resume(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            change(u, 'core', core=pin('core-2'))
+            tor, converge = u.service_container('core_tor')['Id'], u.converge
+
+            def interrupted(name, definition):
+                if name == 'core_tor':
+                    u.converge = converge
+                    raise worker.Failure('command-exit-1')
+                converge(name, definition)
+
+            u.converge = interrupted
+            with self.assertRaisesRegex(worker.Failure, 'command-exit-1'):
+                u.execute()
+            self.assertEqual(u.read('upgrade.json')['step'], 'withdrawn')
+            core = u.service_container('core')['Id']
+            self.assertEqual(u.service_container('core')['Image'], 'image-' + pin('core-2'))
+            self.assertEqual(u.service_container('core_tor')['Id'], tor, 'Tor still belongs to the Core that is gone')
+            u.commands = []
+            u.execute()
+            self.assertEqual(u.service_container('core')['Id'], core, 'a Core on the new image is not replaced again')
+            self.assertFalse(any(x[0] == 'stop' and u.container_name('core') in x for x in u.commands), 'nor stopped')
+            self.assertNotEqual(u.service_container('core_tor')['Id'], tor, 'its Tor is')
+            self.assertEqual(u.service_container('core_tor')['Config']['Labels'][worker.FINGERPRINT],
+                             json.loads((u.home / '.dashnet-compose.json').read_text())['services']['core_tor']['labels'][worker.FINGERPRINT])
+            self.assertEqual(u.read('upgrade.json')['step'], 'done')
+
+    def test_drive_without_an_address_yet_is_waited_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            network = u.service_container('drive_abci')['NetworkSettings']['Networks'][u.project + '_default']
+            address, network['IPAddress'] = network['IPAddress'], ''
+            asked = []
+
+            def connect(target, timeout):
+                asked.append(target)
+                return open(u.root / 'lock', 'a')
+
+            # Docker restarts the container and gives it its address back.
+            with mock.patch.object(scope['time'], 'sleep', lambda s: network.update(IPAddress=address)), \
+                    mock.patch.object(scope['socket'], 'create_connection', connect):
+                Upgrade.wait_abci(u)
+            self.assertEqual(asked, [(address, 26658)])
+            network['IPAddress'] = ''
+            clock = iter(range(0, 10000, 10))
+            with mock.patch.object(scope['time'], 'sleep', lambda s: None), \
+                    mock.patch.object(scope['time'], 'monotonic', lambda: next(clock)):
+                with self.assertRaisesRegex(worker.Failure, 'upgrade-drive-abci-address'):
+                    Upgrade.wait_abci(u)
+
     def test_mining_node_pauses_and_recreates_the_miner_on_the_new_image(self):
         with tempfile.TemporaryDirectory() as tmp:
             u = deployed(tmp, 'wallet')

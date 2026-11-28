@@ -36,10 +36,14 @@ class UpgradeWorker(Worker):
             try:
                 with socket.create_connection(self.abci_address(), timeout=2):
                     return
+            except Failure as error:
+                # Docker reports no address for a container it is restarting.
+                if str(error) != "upgrade-drive-abci-address" or time.monotonic() > deadline:
+                    raise
             except OSError:
                 if time.monotonic() > deadline:
                     raise Failure("upgrade-drive-abci-timeout") from None
-                time.sleep(1)
+            time.sleep(1)
 
     def preserve_core(self):
         expected = self.q["upgrade"]["preserve"]
@@ -206,24 +210,28 @@ class UpgradeWorker(Worker):
                         self.docker("stop", "--time", "120", self.container_name(name), timeout=150)
                 step("withdrawn")
             if marker["step"] == "withdrawn":
-                if not self.running("core", after["core"]):
-                    # Core itself stops only in the quiet part of the DKG cycle.
-                    if validator and self.running("core", before["core"]):
-                        self.wait_dkg_quiet(before["core"])
-                    # The release's dashmate renders Core's new image; its
-                    # configuration is otherwise exactly what was preserved.
-                    self.images = dict(self.images, **after)
-                    r = self.render()
-                    try:
-                        services = [s for s in r.selection if s in CORE_SERVICES]
+                # Core itself stops only in the quiet part of the DKG cycle.
+                if validator and self.running("core", before["core"]):
+                    self.wait_dkg_quiet(before["core"])
+                # The release's dashmate renders Core's new image; its
+                # configuration is otherwise exactly what was preserved.
+                self.images = dict(self.images, **after)
+                r = self.render()
+                try:
+                    services = [s for s in r.selection if s in CORE_SERVICES]
+                    # A resume may find Core replaced and its Tor, which shares
+                    # Core's network namespace, not yet: only what does not run
+                    # this render is converged, and a Core that does keeps running.
+                    if not all(self.converged(r, s) for s in services):
                         self.install(r, services)
                         # Stop Core (it may take up to its grace period) before the
                         # recreate, so Compose never times out mid-replacement.
-                        if self.inspect_container("core"):
+                        core = self.inspect_container("core")
+                        if core and self.label(core) != r.fingerprints["core"]:
                             self.docker("stop", "-t", "120", self.container_name("core"), timeout=150)
                         self.up(r, services)
-                    finally:
-                        self.discard(r)
+                finally:
+                    self.discard(r)
                 self.wait_core(after["core"], synced=False)
                 step("replaced")
             if marker["step"] == "replaced":

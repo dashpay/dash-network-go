@@ -38,7 +38,8 @@ The current profiles are:
   a 13-validator devnet needs `--timeout 240m` or more (it resumes if exceeded). On the mining node the miner pauses and is recreated on the new image. (The miner exits on SIGTERM, so a pause lands inside the two-block window.)
   `dash.conf`, genesis, keys, wallets and chain data are kept; every step is
   journaled in the host marker, so a lost response resumes at the same step and
-  never replaces Core twice. Other images are unchanged. A Core release that needs
+  never replaces Core twice. A replacement that stopped after Core and before its
+  Tor is finished on resume: Tor is converged, the new Core keeps running. Other images are unchanged. A Core release that needs
   new configuration or a hard-fork activation is not handled by this profile.
 
 Image availability is not a compatibility guarantee. The executor requires the
@@ -126,6 +127,13 @@ remote work to settle, then rerun **the same `upgrade` plan/binary** with a fres
 output filename. A hard-killed controller leaves a non-expiring claim; the existing
 [stopped-runner unlock procedure](provisioning.md) applies. Never force-unlock an
 active runner or delete journal/host markers to make a retry pass.
+
+A binary one recipe change later also carries the plan on: it admits the upgrade
+recipe, and the mining control recipe a rollout binds, of the binary before it
+(`UpgradeRecipeCompatible`, `MiningRecipeCompatible`), because both journal the
+same steps in the same host markers. Anything older is refused with `retain exact
+plan/binary`: finish it with the binary that made it. A join plan admits no other
+recipe at all.
 
 An unfinished rollout blocks ordinary `deploy`/`stop` so that they cannot bypass
 pending image intent. Resume that rollout first. Unexpected external process or

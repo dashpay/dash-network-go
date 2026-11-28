@@ -141,6 +141,40 @@ func TestUpgradeEntryPointCannotExecuteLifecycleMutation(t *testing.T) {
 	}
 }
 
+// The admissions name the exact recipes they were reviewed for. A change to
+// any recipe fails here first: decide again what the new one may operate, and
+// write down what it differs by, before any existing plan is refused or admitted.
+func TestPrecedingRecipesAreAdmittedUnderExactlyTheseRecipes(t *testing.T) {
+	unknown := strings.Repeat("0", 64)
+	if RecipeDigest() != "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b" ||
+		UpgradeDigest() != "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380" ||
+		MiningDigest() != "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b" {
+		t.Fatal("a node recipe changed: review RecipeCompatible, UpgradeRecipeCompatible and MiningRecipeCompatible", RecipeDigest(), UpgradeDigest(), MiningDigest())
+	}
+	for _, digest := range []string{RecipeDigest(), "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4", "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2"} {
+		if !RecipeCompatible(digest) {
+			t.Fatal("deployment recipe of an existing network refused", digest)
+		}
+	}
+	if !UpgradeRecipeCompatible(UpgradeDigest()) || !UpgradeRecipeCompatible("5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794") ||
+		!MiningRecipeCompatible(MiningDigest()) || !MiningRecipeCompatible("8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c") {
+		t.Fatal("operation of the preceding binary refused")
+	}
+	if RecipeCompatible(unknown) || UpgradeRecipeCompatible(unknown) || MiningRecipeCompatible(unknown) ||
+		UpgradeRecipeCompatible("2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5") {
+		t.Fatal("unknown recipe admitted")
+	}
+	q := Request{Target: Target{Name: "wallet-1", Role: "wallet"}, Context: Context{MiningNodeName: "wallet-1"},
+		MiningControl: &MiningControl{OperationID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64), RecipeSHA256: "8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c"}}
+	if err := q.validateMining(); err != nil {
+		t.Fatal("mining control of the preceding binary refused", err)
+	}
+	q.MiningControl.RecipeSHA256 = unknown
+	if q.validateMining() == nil {
+		t.Fatal("unknown mining control recipe accepted")
+	}
+}
+
 func TestRenderObservationIsStrict(t *testing.T) {
 	good := &Render{Version: "4.2.0-beta.3", Sidecars: map[string]string{
 		"core_tor":                   "osminogin/tor-simple:0.4.9.11@sha256:" + strings.Repeat("a", 64),

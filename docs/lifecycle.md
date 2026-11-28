@@ -192,9 +192,14 @@ verifies each salted line against the configured credential, then fingerprints
 without the salt, so a render changes a service only when its configuration does.
 Compose recreates exactly the services whose fingerprint (definition and rendered
 files) changed. Rendered files are rewritten in place, as dashmate does, so a
-running container's bind mounts keep seeing them. Platform genesis and node
-identity, once Platform started, never change: a render that would change them
-fails.
+running container's bind mounts keep seeing them: the new content is written
+over the old and the file then cut to length, so a full disk or a killed worker
+does not leave an empty file. dashmate's own state at the top of its home
+(`config.json`, the Compose environment, the render record), which no service
+mounts, is replaced whole. Platform genesis and node identity, once Platform
+started, never change: a render that would change them fails. They are recorded
+when the node's home holds them, so a first `platform-start` that stopped before
+that is simply run again.
 
 Sidecar images (Tor, the rate limiter and its Redis) are the ones the release's
 dashmate selects. The first `deploy` stage has every node render and report them;
@@ -300,6 +305,13 @@ Resume with the **same deployment plan and binary**, using `deploy` again. It
 rechecks the fleet, restores the same identities/registrations and retains genesis.
 Do not regenerate a deployment plan or change generation to bypass an interruption.
 Address/instance, image, identity or genesis drift fails closed.
+
+A later binary operates the network only if it admits the node recipe the plan
+pins (`dashnet recipes` prints a binary's own). Each admission names the exact
+recipes it was reviewed for (`RecipeCompatible` in `internal/node`) and ends with
+the next change to the node recipe, which has to state again what it differs by.
+The recipe a host runs is always the operating binary's; the plan, its ID and the
+hosts' markers stay as they are.
 
 Read-only requests use a separately guarded observation adapter. Compatible RPC
 response decoding can be repaired while retaining the exact original mutation

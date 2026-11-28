@@ -15,6 +15,7 @@ import base64
 import copy
 import datetime
 from decimal import Decimal
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -489,8 +490,17 @@ class Worker:
             response = error
         with response:
             raw = response.read(4 * 1024 * 1024 + 1)
+            status = response.status
         self.require(len(raw) <= 4 * 1024 * 1024, "rpc-response-size")
-        data = json.loads(raw)
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            # Core answers without JSON while its RPC server starts or is busy
+            # (a plain 503) and for a refused credential (an empty 401). That
+            # is an RPC failure a readiness wait retries, named by HTTP status.
+            raise RPCFailure(method, -status)
         if data.get("error"):
             raise RPCFailure(method, data["error"]["code"])
         return data["result"]
@@ -725,7 +735,7 @@ class Worker:
         for name in envs["COMPOSE_FILE"].split(envs.get("COMPOSE_PATH_SEPARATOR") or ":"):
             if name.startswith("/"):
                 path = Path(name)
-                self.require(path.is_relative_to(self.home), "dashmate-compose-file")
+                self.require(path.is_relative_to(self.home) and ".." not in path.parts, "dashmate-compose-file")
                 files.append(base / path.relative_to(self.home))
             else:
                 self.require(re.fullmatch(r"docker-compose[a-z0-9_.-]*\.yml", name), "dashmate-compose-file")
@@ -786,20 +796,34 @@ class Worker:
             ]
         return dict(services=services)
 
-    def write(self, path, data, mode=0o644):
+    def write(self, path, data, mode=0o644, replace=False):
         """Rewrites a file in place, as dashmate does: a running container's
-        bind mount of it keeps seeing it."""
+        bind mount of it keeps seeing it. The new content goes over the old
+        and the file is cut to length afterwards, so a full disk or a kill
+        never leaves it empty. A file that nothing mounts is replaced whole
+        (replace): its readers see the old content or the new, never a part."""
         self.require(not path.is_symlink(), "symlink-refused")
         path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT, mode)
+        # One fixed name: a write that was killed leaves nothing to collect.
+        target = path.with_name("." + path.name + ".new") if replace else path
         try:
-            os.ftruncate(fd, 0)
-            os.write(fd, data)
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, mode)
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            raise Failure("symlink-refused") from None
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.ftruncate(fd, len(data))
+            os.fchmod(fd, mode)
+            self.own(fd)
             os.fsync(fd)
         finally:
             os.close(fd)
-        os.chmod(path, mode)
-        self.own(path)
+        if replace:
+            os.replace(target, path)
 
     def normalized(self, path, data, config):
         """File content without the salts dashmate draws on every render.
@@ -921,7 +945,8 @@ class Worker:
                 self.fresh(stage)
             self.write(stage / "config.json", data, 0o600)
             self.helper(stage, "render")
-            self.write(stage / RENDERED, json.dumps(dict(helper=helper, source=source)).encode(), 0o600)
+            # This record is what makes the stage reusable: whole, or absent.
+            self.write(stage / RENDERED, json.dumps(dict(helper=helper, source=source)).encode(), 0o600, replace=True)
         version = (stage / ".version").read_text().strip()
         self.require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(-[a-z0-9.]+)?", version), "dashmate-version")
         client = [
@@ -947,15 +972,23 @@ class Worker:
             self.guard_identity(r)
         return r
 
-    def guard_identity(self, r):
-        """Platform genesis and node identity, once started, are never replaced."""
-        tenderdash = r.stage / self.config_name / "platform/drive/tenderdash"
-        identity = {
-            name: self.content(tenderdash / name, r.config)
+    def platform_identity(self, base, config):
+        tenderdash = base / self.config_name / "platform/drive/tenderdash"
+        return {
+            name: self.content(tenderdash / name, config)
             for name in ["genesis.json", "node_key.json"]
         }
+
+    def guard_identity(self, r):
+        """Platform genesis and node identity, once started, are never replaced.
+
+        install() records them when it puts them in the home. Until then a
+        render is compared with nothing: a start that stopped before its
+        install renders the same genesis again from the same inputs."""
+        identity = self.platform_identity(r.stage, r.config)
         self.require(all(identity.values()), "missing-platform-identity")
-        self.immutable("platform/identity.json", identity)
+        previous = self.read("platform/identity.json")
+        self.require(previous is None or previous == identity, "immutable-platform-config-changed")
 
     def install(self, r, services):
         """Installs the staged render for the given services: dashmate's own
@@ -974,6 +1007,10 @@ class Worker:
         paths = [p.relative_to(r.stage) for p in sorted(r.stage.rglob("*")) if not p.is_dir()]
         for name in ["config.json", ".envs", ".version", ".dashnet-compose.json", RENDERED]:
             self.require(Path(name) in paths, "dashmate-render-incomplete")
+        # What a service bind-mounts is rewritten in place. dashmate's own state
+        # at the top of the home is read by this tool and by Compose only, and
+        # an unreadable part of it would stop every later render: replaced whole.
+        mounted = {m for service in r.services.values() for m in self.mounts(service)}
         for path in paths:
             source = r.stage / path
             self.require(source.is_file() and not source.is_symlink(), "dashmate-render-incomplete")
@@ -981,11 +1018,16 @@ class Worker:
                 or any(path.is_relative_to(tree) for tree in trees)
             if scoped or not (self.home / path).exists():
                 private = path.name in ["config.json", ".envs", RENDERED] or path.parts[0] == ".client"
-                self.write(self.home / path, source.read_bytes(), 0o600 if private else 0o644)
+                self.write(self.home / path, source.read_bytes(), 0o600 if private else 0o644,
+                           replace=len(path.parts) < 2 and path not in mounted)
         # Parent directories created above belong to the service user too.
         for directory in sorted({(self.home / p).parent for p in paths}):
             if directory.exists():
                 self.own(directory)
+        if Path(self.config_name) / "platform" in trees and self.inputs()[1]:
+            # The home now holds the chain's genesis and this node's key: from
+            # here on every render reads them from it and is held to them.
+            self.immutable("platform/identity.json", self.platform_identity(self.home, r.config))
 
     def discard(self, r):
         """The stage is kept for the next render to reuse."""
@@ -1025,16 +1067,18 @@ class Worker:
         self.dm_compose(
             self.home, "up", "--detach", "--no-deps", "--no-build", "--pull", "never", *services, timeout=600
         )
-        # Converged means running this render. Readiness is the health gates'
-        # job: Tenderdash, for one, restarts until Drive opens ABCI.
         for name in services:
-            value = self.inspect_container(name)
-            self.require(
-                value
-                and (value["State"]["Running"] or value["State"].get("Restarting"))
-                and self.label(value) == r.fingerprints[name],
-                "dashmate-service-not-converged",
-            )
+            self.require(self.converged(r, name), "dashmate-service-not-converged")
+
+    def converged(self, r, name):
+        """Converged means running this render. Readiness is the health gates'
+        job: Tenderdash, for one, restarts until Drive opens ABCI."""
+        value = self.inspect_container(name)
+        return bool(
+            value
+            and (value["State"]["Running"] or value["State"].get("Restarting"))
+            and self.label(value) == r.fingerprints[name]
+        )
 
     def core_config(self):
         """Digest of Core's live dash.conf, without dashmate's per-render salts."""
@@ -1290,6 +1334,8 @@ class Worker:
         self.require(self.t["role"] == "wallet", "wallet-only")
         target = self.q["registration"]
         name = target["name"]
+        # The name becomes a file name below: a node name, as the plan has it.
+        self.require(isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9-]{0,66}", name), "registration-name")
         collateral, owner = self.address(
             "dashnet:" + name + ":collateral"
         ), self.address("dashnet:" + name + ":owner")

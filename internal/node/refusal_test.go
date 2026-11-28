@@ -28,7 +28,7 @@ func TestCallNamesTheStageAndReasonOfAWorkerRefusal(t *testing.T) {
 	want := map[string][2]string{
 		"host-busy":            {"preflight", "host-busy"},
 		"upgrade-host-busy":    {"preflight", "host-busy"},
-		"mining-host-busy":     {"preflight", "blockingioerror"},
+		"mining-host-busy":     {"preflight", "host-busy"},
 		"mining-never-paused":  {"preflight", "mining-owner-or-drift"},
 		"core-image-drift":     {"core-status", "running-image-drift"},
 		"platform-image-drift": {"platform-status", "running-image-drift"},

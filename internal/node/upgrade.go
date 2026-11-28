@@ -21,17 +21,21 @@ func UpgradeDigest() string {
 	return hex.EncodeToString(s[:])
 }
 
-// UpgradeRecipeCompatible permits the preceding plan only when both mutation
-// recipes are unchanged. This admits an observer-only decoding correction on
-// resume without rebinding the reviewed plan or relaxing its content hash.
+// UpgradeRecipeCompatible permits a plan of the preceding binary, so an
+// upgrade it began or only reviewed is carried on by this one without
+// rebinding the plan or relaxing its content hash. Both recipes journal the
+// same steps in the same upgrade.json, and render and fingerprint a node
+// alike. This one differs in what a resume repairs and waits for: a Core
+// replacement that left Core's Tor behind is converged instead of skipped,
+// Drive without a network address yet is waited for, and the node recipe's
+// own changes (RecipeCompatible). All three recipes are pinned, so the
+// admission ends by itself with the next change to any of them.
 func UpgradeRecipeCompatible(digest string) bool {
 	if digest == UpgradeDigest() {
 		return true
 	}
-	mutation := sha256.Sum256([]byte(upgradeRecipe))
-	return digest == "2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5" &&
-		RecipeDigest() == "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4" &&
-		hex.EncodeToString(mutation[:]) == "35d493b735e933fd4315cddc6ce363eef411aaf6ef450cddfa2a58f6464f733c"
+	return digest == "5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794" &&
+		UpgradeDigest() == "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380"
 }
 
 type ImageChange struct {

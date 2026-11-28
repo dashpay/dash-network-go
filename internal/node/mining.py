@@ -34,7 +34,8 @@ with open('/run/dashnet-bootstrap.lock','a') as lock:
         self.require(re.fullmatch('[0-9a-f]{64}',control.get('operationId','')) and
                      re.fullmatch('[0-9a-f]{64}',control.get('containerId','')),'mining-policy')
         with self.lock.open('a') as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:raise Failure('host-busy') from None
             self.owned()
             miner=self.inspect_container('miner')
             self.require(miner and miner['Id']==control['containerId'],'mining-container-drift')
