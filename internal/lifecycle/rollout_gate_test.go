@@ -32,6 +32,8 @@ func TestNativeMiningControlRetriesABusyHost(t *testing.T) {
 	old := hostBusyRetry
 	hostBusyRetry = time.Millisecond
 	defer func() { hostBusyRetry = old }()
+	// As the mining worker reports its lock held by a health sample.
+	held := refusal(t, "mining-host-busy")
 	for _, busy := range []int{2, hostBusyAttempts} {
 		f := upgradeSetup(t)
 		u := f.change(t, "platform", "b")
@@ -42,7 +44,7 @@ func TestNativeMiningControlRetriesABusyHost(t *testing.T) {
 		f.hook = func(q node.Request, o *node.Observation) error {
 			if q.Action == "rollout-mining-status" && refused < busy {
 				refused++
-				return errors.New("node host-busy: exit status 1")
+				return held
 			}
 			leased(u, &paused, q, o)
 			return nil
@@ -185,12 +187,13 @@ func TestNativeReadinessRetakesABaselineThatMissedANode(t *testing.T) {
 		t.Fatal(e)
 	}
 	applied, missed := false, false
+	busy := refusal(t, "host-busy")
 	f.remote.before = func(q node.Request) error {
 		// The first observation after the first replacement opens that
 		// batch's readiness baseline.
 		if q.Action == "core-status" && applied && !missed {
 			missed = true
-			return errors.New("node host-busy: exit status 1")
+			return busy
 		}
 		return nil
 	}

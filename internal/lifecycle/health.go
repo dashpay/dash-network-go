@@ -35,6 +35,13 @@ type samples struct {
 	core     *node.Core
 	platform *node.Platform
 	problems []string
+	// The host worker's own reason for each problem, "" where it gave none.
+	reasons []string
+}
+
+func (s *samples) failed(service string, err error) {
+	s.problems = append(s.problems, service+": "+node.SafeError(err))
+	s.reasons = append(s.reasons, node.RefusalReason(err))
 }
 
 func (r Runner) sample(ctx context.Context, p Plan, record provision.Record, reference int64) map[string]samples {
@@ -58,7 +65,7 @@ func (r Runner) sample(ctx context.Context, p Plan, record provision.Record, ref
 			s := samples{}
 			o, err := r.Remote.Call(ctx, runtimeRequest(p, record, t, "core-status"))
 			if err != nil {
-				s.problems = append(s.problems, "Core: "+node.SafeError(err))
+				s.failed("Core", err)
 			} else {
 				s.core = o.Core
 			}
@@ -67,7 +74,7 @@ func (r Runner) sample(ctx context.Context, p Plan, record provision.Record, ref
 				q.ReferenceHeight = reference
 				o, err = r.Remote.Call(ctx, q)
 				if err != nil {
-					s.problems = append(s.problems, "Platform: "+node.SafeError(err))
+					s.failed("Platform", err)
 				} else {
 					s.platform = o.Platform
 				}

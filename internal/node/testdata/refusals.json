@@ -1,0 +1,8 @@
+{
+  "host-busy": "{\"error\": \"preflight:host-busy\"}",
+  "upgrade-host-busy": "{\"error\": \"preflight:host-busy\"}",
+  "mining-host-busy": "{\"error\": \"preflight:blockingioerror\"}",
+  "mining-never-paused": "{\"error\": \"preflight:mining-owner-or-drift\"}",
+  "core-image-drift": "{\"error\": \"core-status:running-image-drift\"}",
+  "platform-image-drift": "{\"error\": \"platform-status:running-image-drift\"}"
+}

@@ -36,6 +36,8 @@ func upgradeSetupFrom(t *testing.T, build func(*testing.T) (Plan, Runner, *memor
 		t.Fatal(err)
 	}
 	fixture := &upgradeFixture{plan: p, runner: r, store: s, remote: f, installed: installed}
+	// As the host worker refuses to report a service on another image.
+	drift := refusal(t, "platform-image-drift")
 	f.after = func(q node.Request, o *node.Observation) error {
 		if o.Core != nil {
 			o.Core.StartedAt = "2026-09-24T10:00:00Z"
@@ -61,7 +63,7 @@ func upgradeSetupFrom(t *testing.T, build func(*testing.T) (Plan, Runner, *memor
 					continue
 				}
 				if fixture.installed[q.Target.Name][image.Component] != image.Pinned {
-					return errors.New("node running-image-drift: exit status 1") // as the host worker refuses
+					return drift
 				}
 				o.Platform.Containers[image.Component] = digest(q.Target.Name + image.Component + image.Pinned)
 				o.Platform.Restarts[image.Component] = 0
@@ -523,15 +525,16 @@ func TestCoreUpgradeResumesWhileTheCurrentNodeIsMidReplacement(t *testing.T) {
 	f := upgradeSetup(t)
 	u := f.change(t, "core", "b")
 	first := ""
+	busy, drift := refusal(t, "upgrade-host-busy"), refusal(t, "core-image-drift")
 	f.remote.before = func(q node.Request) error {
 		if q.Action == "upgrade-apply" && first == "" {
 			first = q.Target.Name
-			return errors.New("host-busy")
+			return busy
 		}
 		// Until its apply resumes, the interrupted node's Core answers on
 		// neither image (stopped mid-replacement).
 		if q.Action == "core-status" && q.Target.Name == first && callsFor(f.remote, "upgrade-apply") < 2 {
-			return errors.New("running-image-drift")
+			return drift
 		}
 		return nil
 	}
