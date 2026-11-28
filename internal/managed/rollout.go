@@ -26,8 +26,8 @@ func (p Plan) validateRollout() error {
 	if err := p.Rollout.Validate(); err != nil {
 		return err
 	}
-	if p.Operation != "upgrade" || p.Migration != nil {
-		return errors.New("rollout options require an ordinary image upgrade, not a schema migration")
+	if p.Operation != "upgrade" {
+		return errors.New("rollout options require an image upgrade")
 	}
 	for _, name := range p.Rollout.Miners {
 		found := false
@@ -51,13 +51,14 @@ func (p Plan) validateRollout() error {
 	return nil
 }
 
-// Reuse the existing identity-verified miner lease protocol without opting the
-// upgrade into the legacy Platform/config migration. Only mining calls use it.
+// The identity-verified miner lease protocol, under the wire name it has had
+// since the migration it was written for (LegacyTestnetV5). Only mining calls
+// carry it, and only a rollout that pauses mining has one.
 func (p Plan) miningPolicy() *Migration {
 	if p.Rollout != nil && p.Rollout.PauseMining {
 		return &Migration{Kind: LegacyTestnetV5, ReadinessDriven: true, FleetMiningPause: true, Miners: slices.Clone(p.Rollout.Miners)}
 	}
-	return p.Migration
+	return nil
 }
 
 func canWithdrawBatch(s Snapshot, p Plan, targets []Target) error {

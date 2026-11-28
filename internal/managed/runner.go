@@ -28,7 +28,7 @@ type Runner struct {
 	ReadyTimeout time.Duration
 	Progress     func(string)
 	Wait         func(context.Context, time.Duration) error
-	// Set only by the fleet controller while verified owned leases are held.
+	// Set only by a rollout while verified owned mining leases are held.
 	fleetPaused  bool
 	batchTargets []string
 }
@@ -241,12 +241,6 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 	if err = p.enrolled(record); err != nil {
 		return
 	}
-	// Recover an owned pause after controller loss, never a foreign pause.
-	if len(miningTargets(p)) > 0 && !fleetPause(p) && p.Rollout == nil {
-		if err = r.resumeMining(p); err != nil {
-			return
-		}
-	}
 	resuming := record.OperationID == p.ID
 	if !resuming {
 		if record.OperationID != p.PreviousID || (record.Phase != "enrolled" && record.Phase != "complete") {
@@ -315,7 +309,7 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 	r.report("managed-staging")
 	// A live owned pause resumes from its already-staged reviewed plan. Once
 	// mining is confirmed resumed, an image may have been pruned since: stage again.
-	if (!fleetPause(p) && (p.Rollout == nil || !p.Rollout.PauseMining)) || record.MiningPhase == "" || record.MiningPhase == "resumed" {
+	if p.Rollout == nil || !p.Rollout.PauseMining || record.MiningPhase == "" || record.MiningPhase == "resumed" {
 		if err = r.stage(ctx, p); err != nil {
 			return
 		}
@@ -323,10 +317,6 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 
 	if p.Rollout != nil {
 		err = r.executeRollout(ctx, p, &record, save)
-		return
-	}
-	if fleetPause(p) {
-		err = r.executeFleet(ctx, p, &record, save)
 		return
 	}
 	targets := slices.Clone(f.Targets)
@@ -344,12 +334,12 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 		freshWithdrawal := record.Current == ""
 		if record.Current == t.Name {
 			// The host can refuse before stopping anything (a busy lock, a
-			// changed baseline, the epoch/DKG gate), and a request can be lost
-			// on the way. A pending journal name alone is not permission to
+			// changed baseline), and a request can be lost on the way. A
+			// pending journal name alone is not permission to
 			// skip a fresh quorum gate: a target that is healthy and does not
 			// yet run its pinned images would be withdrawn by this resume.
 			o, e := r.Remote.Call(ctx, request(f, t, "observe"))
-			if e == nil && o.Healthy(t) == nil && (p.Migration != nil || !onPins(o, p.Images[t.Name])) {
+			if e == nil && o.Healthy(t) == nil && !onPins(o, p.Images[t.Name]) {
 				freshWithdrawal = true
 			}
 		}
@@ -378,9 +368,14 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 		q.Pins = maps.Clone(p.Images[t.Name])
 		q.Operation = p.Operation
 		q.OperationID = p.ID
-		q.Migration = p.Migration
-		if err = r.applyWithMining(ctx, p, t, q, freshWithdrawal); err != nil {
+		if _, err = r.Remote.Call(ctx, q); err != nil {
 			return
+		}
+		// The target is fully brought back before the fleet-wide gate.
+		if p.Operation == "upgrade" {
+			if err = r.awaitReady(ctx, f, t); err != nil {
+				return
+			}
 		}
 		record.Phase = "verifying"
 		if err = save(); err != nil {
@@ -428,7 +423,7 @@ func (r Runner) verify(ctx context.Context, p Plan, record Record) error {
 						selected = append(selected, c)
 					}
 				}
-				current := p.normalized(h.Snapshot.Nodes[t.Name])
+				current := h.Snapshot.Nodes[t.Name]
 				if e = Preserved(p.Snapshot.Nodes[t.Name], current, selected); e != nil {
 					return fmt.Errorf("%s: %w", t.Name, e)
 				}

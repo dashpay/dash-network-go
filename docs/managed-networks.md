@@ -37,9 +37,13 @@ New **Core fullnode** allocations can join testnet or Moutai through the separat
 [existing-chain join path](join-existing-chain.md). They never copy validator
 identities, mine, register collateral, or silently expand this managed fleet.
 
-The explicit [legacy testnet v5 migration](legacy-testnet-v5.md) adds the reviewed
-Core 24 / Platform 4.1 → 5 runtime configuration delta and permits protocol 13 →
-14 during a managed rollout. It is not an arbitrary Dashmate schema migration.
+The [legacy testnet v5 migration](legacy-testnet-v5.md) (the Core 24 / Platform
+4.1 → 5 runtime configuration delta) is **retired**: it ran once, on 2026-10-15,
+and the engine can neither plan nor resume it. A stored plan that carries its
+policy is refused by name, and a host that still holds its finished
+`operation.json` is treated as a host after any finished operation. One thing
+of it is in daily use: the miner lease behind `--pause-mining`, which keeps the
+wire name `legacy-testnet-v5`.
 
 **Not implemented:** adding/registering additional existing-network validators,
 general configuration/schema/protocol migration, resets, automatic downgrade or abandoning

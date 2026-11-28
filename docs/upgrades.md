@@ -233,6 +233,11 @@ stops; run the same plan again and it pauses anew.
 The controller resumes mining on completion, error or cancellation. That
 resume is a request that can itself fail; the host's recovery timer is the
 fallback, and after a failed cleanup the mining state should be checked.
+On a managed miner the timer is armed before the pause is recorded, so a pause
+that could not be armed leaves nothing behind. The timer does not survive a
+reboot of the miner host: a pause whose fifteen minutes have passed is then
+restored by the next mining call of any operation (it starts the same unit the
+timer would have started), instead of refusing every later pause.
 Managed Testnet uses the explicitly enrolled `miner-1` / `miner-2` service identities;
 native devnets use their exact deployment miner. Independent host recovery timers
 cover controller loss. A Core upgrade handles the native mining host last, alone,

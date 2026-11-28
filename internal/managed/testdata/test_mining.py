@@ -17,9 +17,11 @@ class MiningTest(unittest.TestCase):
   def run(args,**kwargs):
    state['calls'].append(args)
    if args[0]=='systemd-run':
-    self.assertTrue(worker.read('mining-pause.json')['paused']);compile(args[args.index('-c')+1],'<recovery>','exec')
+    # The watchdog is armed for a receipt that is not on record yet.
+    receipt=worker.read('mining-pause.json')
+    self.assertTrue(receipt is None or receipt.get('token')!=args[-1]);compile(args[args.index('-c')+1],'<recovery>','exec')
    if args[:2]==['systemctl','stop']:
-    self.assertEqual('systemd-run',state['calls'][-2][0]);state['active']=False
+    self.assertEqual('systemd-run',state['calls'][-2][0]);self.assertTrue(worker.read('mining-pause.json')['paused']);state['active']=False
    if args[:2]==['systemctl','start']:state['active']=True
    return b''
   return worker,state,run
@@ -36,6 +38,42 @@ class MiningTest(unittest.TestCase):
    worker.atomic('mining-pause.json',{'paused':True,'operationId':'b'*64,'serviceHash':'hash'})
    with patch.object(w,'run',run),self.assertRaisesRegex(w.Failure,'mining-owner-or-drift'):worker.mining_resume()
    self.assertFalse(state['calls'])
+ def test_running_foreign_lease_is_neither_resumed_nor_taken_over(self):
+  with tempfile.TemporaryDirectory() as root:
+   worker,state,run=self.fixture(root);state['active']=False
+   lease={'paused':True,'operationId':'b'*64,'serviceHash':'hash','expiresAt':int(time.time())+600,'token':'t'*32}
+   worker.atomic('mining-pause.json',lease)
+   with patch.object(w,'run',run),self.assertRaisesRegex(w.Failure,'mining-owner-or-drift'):worker.mining_resume()
+   with patch.object(w,'run',run),self.assertRaisesRegex(w.Failure,'mining-existing-pause'):worker.mining_pause()
+   self.assertFalse(state['calls']);self.assertEqual(lease,worker.read('mining-pause.json'))
+ def test_lapsed_pause_without_its_watchdog_does_not_refuse_every_later_operation(self):
+  # The watchdog is a transient timer: a reboot removes it and leaves the
+  # miner stopped, with a receipt that only its own operation could clear.
+  for action in ['mining_pause','mining_resume']:
+   with tempfile.TemporaryDirectory() as root:
+    worker,state,run=self.fixture(root);state['active']=False
+    worker.atomic('mining-pause.json',{'paused':True,'operationId':'b'*64,'serviceHash':'hash','expiresAt':int(time.time())-60,'token':'t'*32})
+    with patch.object(w,'run',run),patch.object(w.time,'sleep'):result=getattr(worker,action)()
+    self.assertEqual(['systemctl','start','dashd-generate-miner.service'],state['calls'][0])
+    receipt=worker.read('mining-pause.json')
+    if action=='mining_resume':
+     # Mining is restored, as the timer would have restored it.
+     self.assertTrue(state['active']);self.assertEqual(1,len(state['calls']))
+     self.assertEqual(('b'*64,False,True),(receipt['operationId'],receipt['paused'],receipt['watchdogResumed']))
+    else:
+     # Restored first, then paused anew for this operation under a new watchdog.
+     self.assertEqual(['systemctl','systemd-run','systemctl'],[c[0] for c in state['calls']])
+     self.assertFalse(state['active']);self.assertTrue(result['mining']['paused'])
+     self.assertEqual(('a'*64,True),(receipt['operationId'],receipt['paused']));self.assertNotEqual('t'*32,receipt['token'])
+ def test_lapsed_pause_of_a_changed_unit_is_left_alone(self):
+  # As the watchdog itself refuses to start a unit that is not the one paused.
+  with tempfile.TemporaryDirectory() as root:
+   worker,state,run=self.fixture(root);state['active']=False
+   lease={'paused':True,'operationId':'b'*64,'serviceHash':'other-unit','expiresAt':int(time.time())-60,'token':'t'*32}
+   worker.atomic('mining-pause.json',lease)
+   with patch.object(w,'run',run),self.assertRaisesRegex(w.Failure,'mining-existing-pause'):worker.mining_pause()
+   with patch.object(w,'run',run),self.assertRaisesRegex(w.Failure,'mining-owner-or-drift'):worker.mining_resume()
+   self.assertFalse(state['calls']);self.assertEqual(lease,worker.read('mining-pause.json'))
  def test_unowned_inactive_service_not_started(self):
   with tempfile.TemporaryDirectory() as root:
    worker,state,run=self.fixture(root);state['active']=False
@@ -52,7 +90,7 @@ class MiningTest(unittest.TestCase):
    self.assertTrue(worker.read('mining-pause.json')['paused'])
    with patch.object(w,'run',run):worker.mining_resume()
    self.assertTrue(state['active'])
- def test_failed_watchdog_arm_never_stops_generation(self):
+ def test_failed_watchdog_arm_never_stops_generation_and_records_no_pause(self):
   with tempfile.TemporaryDirectory() as root:
    worker,state,run=self.fixture(root)
    def broken(args,**kwargs):
@@ -60,20 +98,12 @@ class MiningTest(unittest.TestCase):
     return run(args,**kwargs)
    with patch.object(w,'run',broken),self.assertRaisesRegex(w.Failure,'arm-failed'):worker.mining_pause()
    self.assertTrue(state['active'])
+   # Nothing was paused, so nothing says so: the next operation is not
+   # refused for a pause that never happened.
+   self.assertIsNone(worker.read('mining-pause.json'))
+   worker.q['operationId']='b'*64
+   with patch.object(w,'run',run),patch.object(w.time,'sleep'):self.assertTrue(worker.mining_pause()['mining']['paused'])
    with patch.object(w,'run',run):worker.mining_resume()
- def test_live_dkg_phase_overrides_quiet_height(self):
-  import datetime
-  with tempfile.TemporaryDirectory() as root:
-   worker,state,run=self.fixture(root)
-   # Choose an anchor so the live wall clock is always inside the epoch window.
-   worker.q['migration']['epochStart']=(datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(minutes=15)).isoformat()
-   def rpc(selected,method,*args):
-    if method=='getblockcount':return 24*100+13
-    return {'session':[{'llmqType':'test','status':{'phase':4}}]}
-   worker.rpc=rpc
-   with self.assertRaisesRegex(w.Failure,'migration-dkg-active'):worker.migration_window({})
-   worker.rpc=lambda selected,method,*args:24*100+13 if method=='getblockcount' else {'session':[{'status':{'phase':6}}]}
-   worker.migration_window({})
  def test_fleet_renew_arms_before_commit_and_old_timer_is_cancelled(self):
   with tempfile.TemporaryDirectory() as root:
    worker,state,run=self.fixture(root);worker.q['migration']['fleetMiningPause']=True
@@ -117,5 +147,3 @@ class MiningTest(unittest.TestCase):
     for action in ['mining_pause','mining_status','mining_renew','mining_resume']:
      worker.q['action']=action;worker.execute()
    self.assertTrue(state['active']);self.assertFalse(worker.read('mining-pause.json')['paused'])
-   worker.q['action']='admit';worker.migration_window=lambda selected:None
-   with patch.object(w,'open',local_open,create=True):worker.execute()

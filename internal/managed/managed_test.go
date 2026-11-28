@@ -468,10 +468,25 @@ func TestCoreUpgradePermitsOnlyTenderdashSelfRestart(t *testing.T) {
 	}
 }
 func TestPreviousRecipePlanStaysResumable(t *testing.T) {
-	previous := "c699cb84115ba5008933d5e816e1e64dce71317b0ada10785d73d4791e3fe639"
-	current := RecipeDigest() == "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308"
-	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted(strings.Repeat("0", 64)) {
+	previous := "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308"
+	current := RecipeDigest() == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d"
+	// The recipe before the preceding one is no longer admitted.
+	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted("c699cb84115ba5008933d5e816e1e64dce71317b0ada10785d73d4791e3fe639") || recipeAccepted(strings.Repeat("0", 64)) {
 		t.Fatal("recipe acceptance is not limited to this recipe and its pinned predecessor")
+	}
+	// A plan the preceding executor made is run, and resumed, by this one.
+	s, r, _, _ := setup(t)
+	enroll(t, s, r)
+	p, e := Build(s, "upgrade", "tenderdash", "", pins(s, "tenderdash", "b"), time.Now())
+	if e != nil {
+		t.Fatal(e)
+	}
+	p.Recipe, p.ID = previous, ""
+	p.ID = hash(p)
+	ctx, c := deadline()
+	defer c()
+	if record, e := r.Execute(ctx, p); current && (e != nil || record.Phase != "complete") {
+		t.Fatal("plan of the preceding executor refused:", e)
 	}
 }
 func TestReadOnlyImportPreservesUnknownTarget(t *testing.T) {

@@ -84,8 +84,10 @@ func (r Remote) Call(ctx context.Context, q Request) (Observation, error) {
 		if q.Migration == nil || !q.Migration.ReadinessDriven || q.Migration.Kind != LegacyTestnetV5 || q.Fleet.ChainType != "testnet" || q.Target.Role != "core" || !slices.Contains(q.Migration.Miners, q.Target.Name) || q.Expected == nil || !digestRE.MatchString(q.OperationID) || q.Operation != "upgrade" {
 			return Observation{}, errors.New("explicit plan-bound testnet mining policy required")
 		}
-	case "stage", "apply", "admit":
-		if !digestRE.MatchString(q.OperationID) || q.Expected == nil || (q.Operation != "deploy" && q.Operation != "upgrade") {
+	case "stage", "apply":
+		// The lease policy belongs to mining calls alone: the worker refuses a
+		// replacement that carries one (the migration it once named is retired).
+		if q.Migration != nil || !digestRE.MatchString(q.OperationID) || q.Expected == nil || (q.Operation != "deploy" && q.Operation != "upgrade") {
 			return Observation{}, errors.New("reviewed operation required")
 		}
 		for c, pin := range q.Pins {

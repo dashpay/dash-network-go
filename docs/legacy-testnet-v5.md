@@ -1,5 +1,18 @@
 # Legacy testnet: in-place Platform 4.1 → 5
 
+> **Retired. This page is a dated record, not a description of the tool.**
+> The migration ran once, on Testnet on 2026-10-15, and can no longer be
+> planned or resumed: `managed-plan` has no `--migration` option, a stored plan
+> that carries the policy is refused by name, and the host worker has no
+> migration code. The code existed from commit `7cc66dd` to `d428dbc`; what
+> follows describes it as it was there.
+>
+> Two things remain. The miner lease (`--pause-mining`) was written for this
+> migration and is still used by ordinary rollouts, under the same wire name
+> `legacy-testnet-v5`. A validator that was migrated may still hold the
+> migration's `operation.json`; a finished one is treated as the record of any
+> finished operation and replaced by the next.
+
 The ordinary managed image replacement is **not sufficient** for this transition.
 `managed-plan --migration policy.json` opts into a fixed `legacy-testnet-v5`
 adapter. No wipe, reset, bootstrap, vote, key export, database replacement,

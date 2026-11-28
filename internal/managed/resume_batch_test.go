@@ -48,7 +48,6 @@ func (h *resumeHosts) applied(name string) int {
 func journaledPair(t *testing.T) (Plan, Runner, *resumeHosts, []string) {
 	t.Helper()
 	p, r, b := fleetFixture(t)
-	p.Migration = nil
 	if err := p.WithRollout(rollout.Options{Concurrency: 2}); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +184,7 @@ func TestSerialResumeGatesACurrentTargetThatStillServes(t *testing.T) {
 }
 
 func TestFleetLeaseStopAnswersOnce(t *testing.T) {
-	p, r, _ := fleetFixture(t)
+	p, r, _ := pausingFixture(t)
 	ctx, c := deadline()
 	defer c()
 	run, stop := (&fleetLease{r: r, p: p}).keep(ctx, time.Hour)

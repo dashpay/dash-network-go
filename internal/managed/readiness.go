@@ -121,7 +121,7 @@ func (r Runner) readinessHealth(ctx context.Context, p Plan) (Health, error) {
 					}
 				}
 			}
-			if strings.Contains(problem, "identity/configuration/protocol changed") || strings.Contains(problem, "not advancing") || strings.Contains(problem, "PoSe penalty increased") {
+			if strings.Contains(problem, "identity/configuration/protocol changed") || strings.Contains(problem, "not advancing") {
 				return continuity, errors.New("readiness continuity failed: " + problem)
 			}
 		}
@@ -164,13 +164,17 @@ func (r Runner) readinessHealth(ctx context.Context, p Plan) (Health, error) {
 // after a successful post-withdrawal progression proof. It still checks actual
 // health, identities, common Platform history and current available quorum.
 func (r Runner) withdrawalHealth(ctx context.Context, p Plan) (Health, error) {
-	if p.Rollout == nil && (p.Migration == nil || !p.Migration.ReadinessDriven) {
+	if p.Rollout == nil {
 		return r.planHealth(ctx, p)
 	}
+	return r.agreementHealth(ctx, r.rolloutSnapshot(p), p, "batch readiness"), ctx.Err()
+}
+
+// A plan bound to a rollout polls from a fixed baseline; one applied a target
+// at a time observes a whole window, as a doctor run does.
+func (r Runner) planHealth(ctx context.Context, p Plan) (Health, error) {
 	if p.Rollout != nil {
-		return r.agreementHealth(ctx, r.rolloutSnapshot(p), p, "batch readiness"), ctx.Err()
+		return r.readinessHealth(ctx, p)
 	}
-	first := Observe(ctx, p.Snapshot.Fleet, r.Remote, 0)
-	second := Observe(ctx, p.Snapshot.Fleet, r.Remote, referenceHeight(first))
-	return assessHealth(p.Snapshot, first, second, &p, "fresh withdrawal", false), ctx.Err()
+	return doctorWithPlan(ctx, p.Snapshot, r.Remote, r.window(), r.wait, p.Targets, &p)
 }
