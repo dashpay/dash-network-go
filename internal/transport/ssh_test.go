@@ -46,6 +46,13 @@ func key(t *testing.T) (ssh.Signer, string) {
 }
 func server(t *testing.T, host, client ssh.Signer, handle func(ssh.Channel, string), extraHosts ...ssh.Signer) (Endpoint, *atomic.Int32) {
 	t.Helper()
+	return serverAnswering(t, true, host, client, handle, extraHosts...)
+}
+
+// A server that does not answer connection-level requests models a peer whose
+// sshd has stopped responding while the TCP connection stays open.
+func serverAnswering(t *testing.T, answer bool, host, client ssh.Signer, handle func(ssh.Channel, string), extraHosts ...ssh.Signer) (Endpoint, *atomic.Int32) {
+	t.Helper()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +89,9 @@ func server(t *testing.T, host, client ssh.Signer, handle func(ssh.Channel, stri
 					return
 				}
 				defer sc.Close()
-				go ssh.DiscardRequests(reqs)
+				if answer {
+					go ssh.DiscardRequests(reqs)
+				}
 				for incoming := range chans {
 					if incoming.ChannelType() != "session" {
 						_ = incoming.Reject(ssh.UnknownChannelType, "unsupported")
@@ -277,5 +286,41 @@ func TestSSHKeyPermissionsAndDeadline(t *testing.T) {
 	}
 	if _, err = remote.Run(context.Background(), e, "safe", ""); err == nil {
 		t.Fatal("unbounded SSH allowed")
+	}
+}
+
+// A peer that stops answering must not hold a command for its whole deadline;
+// a live host whose command is merely slow must not be cut off.
+func TestSSHSilentPeerEndsTheCommand(t *testing.T) {
+	interval, silence := keepAliveInterval, keepAliveSilence
+	keepAliveInterval, keepAliveSilence = 20*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { keepAliveInterval, keepAliveSilence = interval, silence })
+	for _, kind := range []string{"silent", "slow"} {
+		t.Run(kind, func(t *testing.T) {
+			host, _ := key(t)
+			client, path := key(t)
+			e, _ := serverAnswering(t, kind == "slow", host, client, func(ch ssh.Channel, command string) {
+				time.Sleep(700 * time.Millisecond)
+				_, _ = ch.Write([]byte("done"))
+				exit(ch, 0)
+			})
+			remote, err := NewSSH("ubuntu", path, knownFile(t, e, host.PublicKey(), "trusted"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+			defer cancel()
+			started := time.Now()
+			out, err := remote.Run(ctx, e, "safe", "")
+			if kind == "slow" {
+				if err != nil || string(out) != "done" {
+					t.Fatal("a live host was cut off during a slow command", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "stopped answering") || ctx.Err() != nil || time.Since(started) > 600*time.Millisecond {
+				t.Fatal("a silent peer held the command", err, time.Since(started))
+			}
+		})
 	}
 }

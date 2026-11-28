@@ -189,6 +189,15 @@ func (r Runner) Execute(ctx context.Context, p Plan, stop bool) (result provisio
 	}
 	verifyFirst := e.r.Deployment != nil && e.r.Deployment.GenesisCoreHeight > 0 &&
 		(e.r.Deployment.Stage == "health" || e.r.Deployment.Stage == "ready")
+	// A network that is ready or stopped has a state worth keeping, and an
+	// upgrade requires "network-ready". Ask the read-only preflight questions
+	// before the journal says "deploying": a run that cannot even reach the
+	// fleet then leaves the record exactly as it found it.
+	if e.r.Deployment != nil && (e.r.Deployment.Phase == "network-ready" || e.r.Deployment.Phase == "stopped") {
+		if err = e.preflight(); err != nil {
+			return
+		}
+	}
 	if e.r.Deployment == nil {
 		e.r.Deployment = &provision.DeploymentProgress{PlanID: p.ID, Nodes: map[string]provision.DeploymentNode{}}
 	}
@@ -256,6 +265,31 @@ func (r Runner) Execute(ctx context.Context, p Plan, stop bool) (result provisio
 	}
 	err = e.deploy()
 	return
+}
+
+// preflight is the fleet preflight without a journal: the exact hosts are
+// live, and every one of them answers the read-only inspection.
+func (e *execution) preflight() error {
+	if err := liveScope(e.ctx, e.p, e.r, e.runner.Cloud); err != nil {
+		return err
+	}
+	failures := make([]error, len(e.p.Targets))
+	limit := make(chan struct{}, concurrency("inspect"))
+	var wg sync.WaitGroup
+	for i, t := range e.p.Targets {
+		q := runtimeRequest(e.p, e.r, t, "inspect")
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			limit <- struct{}{}
+			defer func() { <-limit }()
+			if _, err := e.runner.Remote.Call(e.ctx, q); err != nil {
+				failures[i] = fmt.Errorf("inspect %s: %w", t.Name, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return errors.Join(failures...)
 }
 
 // concurrency bounds hosts worked on at once. Renders (each runs the release's

@@ -120,9 +120,62 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 	return n, nil // Drain excess so a noisy remote process cannot block cancellation.
 }
 
+// A command may run for as long as its context allows, and that can be hours.
+// A peer that stops answering (a frozen host, a dropped path that still
+// acknowledges TCP) would hold the call for all of it. While a command runs,
+// the server is asked every keepAliveInterval for the reply OpenSSH gives to
+// "keepalive@openssh.com"; a request still unanswered after keepAliveSilence
+// ends the connection. A slow command on a live host always answers.
+var keepAliveInterval, keepAliveSilence = 30 * time.Second, 2 * time.Minute
+
+// keepAlive closes conn when the peer leaves a keepalive unanswered. It
+// reports whether it did, once stop has been called.
+func keepAlive(client *ssh.Client, conn net.Conn) (stop func() bool) {
+	done, finished := make(chan struct{}), make(chan struct{})
+	silent := false
+	go func() {
+		defer close(finished)
+		ticker := time.NewTicker(keepAliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+			}
+			reply := make(chan error, 1)
+			go func() {
+				_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+				reply <- err
+			}()
+			limit := time.NewTimer(keepAliveSilence)
+			select {
+			case <-done:
+				limit.Stop()
+				return
+			case err := <-reply:
+				limit.Stop()
+				if err != nil {
+					return // The connection has already failed; Run reports it.
+				}
+			case <-limit.C:
+				silent = true
+				_ = conn.Close()
+				return
+			}
+		}
+	}()
+	return func() bool {
+		close(done)
+		<-finished
+		return silent
+	}
+}
+
 // Run bounds handshake, execution and output, and closes the socket on context
-// cancellation. Closing SSH is NOT proof that a remote process has stopped:
-// callers must use a host-side lock and reconciliation before retrying.
+// cancellation or when the peer stops answering. Closing SSH is NOT proof that
+// a remote process has stopped: callers must use a host-side lock and
+// reconciliation before retrying.
 func (s *SSH) Run(ctx context.Context, e Endpoint, command, stdin string) ([]byte, error) {
 	if s == nil || s.config == nil || e.HostAlias == "" || net.ParseIP(e.Address) == nil || e.Port < 1 || e.Port > 65535 {
 		return nil, errors.New("invalid SSH transport or endpoint")
@@ -192,9 +245,14 @@ func (s *SSH) Run(ctx context.Context, e Endpoint, command, stdin string) ([]byt
 	session.Stdout = stdout
 	session.Stderr = io.Discard // Never put remote banners, package logs or secrets in the journal.
 	session.Stdin = bytes.NewBufferString(stdin)
+	alive := keepAlive(client, conn)
 	err = session.Run(command)
+	silent := alive()
 	if err := expired(); err != nil {
 		return nil, err
+	}
+	if silent && err != nil {
+		return nil, errors.New("SSH peer stopped answering; remote outcome unknown")
 	}
 	if stdout.overflow {
 		return nil, errors.New("SSH stdout exceeded 64 KiB; response refused")
