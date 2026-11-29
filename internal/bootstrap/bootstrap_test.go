@@ -80,15 +80,31 @@ type remoteFake struct {
 	before          func(string, string) error
 	afterApply      func(string) error
 	response        func(*Observation)
+	// meet, when set, holds each preparation until a second one has begun (or
+	// five seconds have passed): hosts prepared side by side are then seen side
+	// by side whatever the scheduler does, and hosts prepared one at a time
+	// never are. A sleep in its place showed the overlap only on a quiet runner.
+	meet    chan struct{}
+	arrived int
 }
 
 func (f *remoteFake) Run(ctx context.Context, e transport.Endpoint, command, script string) ([]byte, error) {
 	f.mu.Lock()
 	f.active++
 	f.peak = max(f.peak, f.active)
+	meet := f.meet
+	if meet != nil && strings.Contains(command, " 'apply' ") {
+		if f.arrived++; f.arrived == 2 {
+			close(meet)
+		}
+	}
 	f.mu.Unlock()
-	if strings.Contains(command, " 'apply' ") {
-		time.Sleep(5 * time.Millisecond) // let concurrent preparations overlap
+	if meet != nil && strings.Contains(command, " 'apply' ") {
+		select {
+		case <-meet:
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -171,6 +187,7 @@ func TestHostsPrepareConcurrently(t *testing.T) {
 	if len(p.Targets) < 2 {
 		t.Fatal("fixture needs several hosts")
 	}
+	f.meet = make(chan struct{})
 	r, err := run(t, p, c, s, f)
 	if err != nil {
 		t.Fatal(err)
@@ -377,13 +394,25 @@ func TestFleetStartsNothingPastAFailedCheckpoint(t *testing.T) {
 	}
 	var mu sync.Mutex
 	started, running, peak := 0, 0, 0
+	// Each host waits until two have run at once (or gives up), so the peak
+	// does not depend on how the runner schedules a short sleep.
+	two := make(chan struct{})
 	work := func(_ context.Context, target Target) (provision.BootstrapNode, error) {
 		mu.Lock()
 		started++
 		running++
-		peak = max(peak, running)
+		if peak = max(peak, running); running == 2 && peak == 2 {
+			select {
+			case <-two:
+			default:
+				close(two)
+			}
+		}
 		mu.Unlock()
-		time.Sleep(2 * time.Millisecond)
+		select {
+		case <-two:
+		case <-time.After(5 * time.Second):
+		}
 		mu.Lock()
 		running--
 		mu.Unlock()
