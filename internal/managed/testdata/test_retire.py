@@ -2,9 +2,11 @@
 and when the host refuses (no live hosts)."""
 import copy
 import hashlib
+import itertools
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import urllib.parse
 
 import test_operation as fixture
@@ -24,7 +26,7 @@ class Engine(fixture.Engine):
     """Adds Docker's image list and removal. Like Docker, it will not remove an
     image a container uses, and it can refuse one for a reason of its own."""
     def __init__(self):
-        super().__init__(); self.refused = set(); self.removed = []
+        super().__init__(); self.refused = set(); self.removed = []; self.stalled = None
 
     def call(self, method, path, body=None, **kw):
         if path == '/images/json':
@@ -34,6 +36,7 @@ class Engine(fixture.Engine):
             self.calls.append((method, path))
             image = urllib.parse.unquote(path[len('/images/'):])
             assert '?' not in image, 'forced or unpruned removal requested'
+            if image == self.stalled: raise TimeoutError('the daemon does not answer')
             if image in self.refused or any(c['Image'] == image for c in self.containers.values()):
                 raise w.Failure('docker-api-409')
             self.images = {k: v for k, v in self.images.items() if v['Id'] != image}
@@ -69,10 +72,15 @@ def upgraded(root):
         nameless=image('nameless', []),
         # A Drive image somebody also keeps under a name of their own.
         mirrored=image('drive-mirror', ['dashpay/drive@' + digest('drive mirror')], ['registry.example/keep/drive:pinned']),
+        # One known only under a mirror, where the replaced Drive image is known too.
+        mirror_only=image('drive-mirror-only', ['registry.example/mirror/drive@' + digest('drive mirror only')]),
+        # Built or loaded on this host: a tag, no digest, and no registry to pull it from again.
+        local=image('drive-local', [], ['dashpay/drive:debug']),
         # An old Drive image a stopped container of somebody else's still points at.
         held=image('drive-held', ['dashpay/drive@' + digest('drive held')]),
     )
     engine.refused.add(left['dapi_refused'])
+    engine.images[pin('old', 'drive')]['RepoDigests'].append('registry.example/mirror/drive@' + pin('old', 'drive').split('@')[1])
     engine.containers['somebody-elses'] = dict(Id=hashlib.sha256(b'else').hexdigest(), Name='/somebody-elses', Image=left['held'], Config=dict(Image='dashpay/drive:old'),
                                               Mounts=[], State=dict(Running=False, StartedAt='then'), RestartCount=0, HostConfig=dict(NetworkMode='bridge'), NetworkSettings=dict(Networks={}))
     free = iter([10 * 2**30, 13 * 2**30])
@@ -93,7 +101,7 @@ class RetireTest(unittest.TestCase):
             for component in ['drive', 'tenderdash', 'dapi']:
                 self.assertIn(pin('new', component), present); self.assertIn(pin('old', component), present)
             self.assertIn(pin('old', 'core'), present)
-            for kept in ['dapi_refused', 'core_two_back', 'stranger', 'untagged', 'nameless', 'mirrored', 'held']:
+            for kept in ['dapi_refused', 'core_two_back', 'stranger', 'untagged', 'nameless', 'mirrored', 'mirror_only', 'local', 'held']:
                 self.assertIn(left[kept], present, kept)
             # No container was touched, and the host's record is as the upgrade left it.
             self.assertEqual(services, engine.containers)
@@ -103,6 +111,32 @@ class RetireTest(unittest.TestCase):
             # Again: nothing left to remove but the one Docker refuses.
             worker.free = lambda: 0
             self.assertEqual(dict(images=0, left=1, freedBytes=0), worker.retire()['retired'])
+
+    def test_a_plan_that_names_docker_hub_in_full_retires_the_same_images(self):
+        """Docker lists a Docker Hub image without the registry; a plan may pin it with."""
+        with tempfile.TemporaryDirectory() as tmp:
+            worker, engine, left = upgraded(Path(tmp))
+            full = {c: 'docker.io/' + p for c, p in worker.q['pins'].items()}
+            for c, p in worker.q['pins'].items(): engine.images[full[c]] = engine.images[p]
+            worker.atomic('operation.json', dict(worker.read('operation.json'), pins=full)); worker.q['pins'] = full
+            self.assertEqual(dict(images=3, left=1, freedBytes=3 * 2**30), worker.retire()['retired'])
+            self.assertEqual(sorted([left['drive_two_back'], left['drive_three_back'], left['tenderdash_two_back']]), sorted(engine.removed))
+
+    def test_a_host_stops_after_a_minute_or_when_the_daemon_stops_answering(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            worker, engine, left = upgraded(Path(tmp))
+            # The clock is read once for the deadline and once before each removal.
+            with mock.patch.object(w.time, 'monotonic', side_effect=itertools.chain([0, 0, 0], itertools.repeat(100))):
+                self.assertEqual(dict(images=2, left=2), {k: v for k, v in worker.retire()['retired'].items() if k != 'freedBytes'})
+            self.assertEqual(2, len(engine.removed))
+        with tempfile.TemporaryDirectory() as tmp:
+            worker, engine, left = upgraded(Path(tmp))
+            engine.stalled = left['drive_three_back']
+            result = worker.retire()['retired']
+            self.assertEqual([left['drive_two_back']], engine.removed)
+            self.assertEqual((1, 3), (result['images'], result['left']))
+            # Nothing more was asked of a daemon that had stopped answering.
+            self.assertEqual(2, sum(1 for method, _ in engine.calls if method == 'DELETE' and _.startswith('/images/')))
 
     def test_nothing_is_removed_unless_this_upgrade_is_complete_on_this_host(self):
         def refused(code, change):

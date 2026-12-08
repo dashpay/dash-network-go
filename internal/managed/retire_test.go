@@ -1,6 +1,7 @@
 package managed
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"reflect"
@@ -82,7 +83,7 @@ func TestCompletedUpgradeRetiresSupersededImages(t *testing.T) {
 			}
 			seen[q.Target.Name] = true
 		}
-		if !slices.Contains(lines(), "managed images validator-07: 2 superseded removed, 1 left, 3 MB freed") {
+		if !slices.Contains(lines(), "managed images validator-07: 2 removed, 1 left, about 3 MB freed") {
 			t.Fatalf("rolling=%v: what a host removed is not reported: %q", rolling, lines())
 		}
 		// The same plan again finds the operation complete and removes nothing more.
@@ -95,8 +96,10 @@ func TestCompletedUpgradeRetiresSupersededImages(t *testing.T) {
 	}
 }
 
-// A host that refuses, or cannot be reached, keeps its images. The upgrade is
-// complete all the same, and the line names the host.
+// A host that refuses has removed nothing, and its line says its images were
+// left in place. One that could not be reached or did not answer may have
+// started: its line says only that nothing was confirmed. The upgrade is
+// complete either way.
 func TestRetireFailureLeavesTheUpgradeComplete(t *testing.T) {
 	s, r, m, b := setup(t)
 	enroll(t, s, r)
@@ -106,8 +109,14 @@ func TestRetireFailureLeavesTheUpgradeComplete(t *testing.T) {
 		t.Fatal(e)
 	}
 	b.after = func(q Request) error {
-		if q.Action == "retire" && q.Target.Name == "validator-03" {
-			return errors.New("host-busy")
+		if q.Action != "retire" {
+			return nil
+		}
+		switch q.Target.Name {
+		case "validator-03":
+			return &workerError{code: "host-busy", cause: errors.New("exit status 1")}
+		case "validator-11":
+			return errors.New("connection lost")
 		}
 		return nil
 	}
@@ -117,18 +126,58 @@ func TestRetireFailureLeavesTheUpgradeComplete(t *testing.T) {
 	if e != nil || record.Phase != "complete" || m.r.Phase != "complete" || m.r.LastError != "" {
 		t.Fatal("a host that kept its images failed the upgrade:", e, record.Phase, m.r.LastError)
 	}
-	var refused, removed int
+	var refused, unconfirmed, removed int
 	for _, line := range lines() {
-		if strings.HasPrefix(line, "managed images validator-03: left in place: ") {
+		switch {
+		case strings.HasPrefix(line, "managed images validator-03: left in place: ") && strings.Contains(line, "host-busy"):
 			refused++
-		} else if strings.HasPrefix(line, "managed images ") && strings.Contains(line, " superseded removed") {
+		case strings.HasPrefix(line, "managed images validator-11: not confirmed: "):
+			unconfirmed++
+		case strings.HasPrefix(line, "managed images ") && strings.Contains(line, " removed, "):
 			removed++
 		}
 	}
-	if refused != 1 || removed != len(s.Fleet.Targets)-1 {
-		t.Fatalf("%d refusals and %d removals reported: %q", refused, removed, lines())
+	if refused != 1 || unconfirmed != 1 || removed != len(s.Fleet.Targets)-2 {
+		t.Fatalf("%d refusals, %d unconfirmed and %d removals reported: %q", refused, unconfirmed, removed, lines())
 	}
 }
+
+// One host that never answers costs its own two minutes, not the other hosts'
+// turn: each call has a deadline of its own inside the window for all of them.
+func TestRetireBoundsEachHostOnItsOwn(t *testing.T) {
+	s, r, _, _ := setup(t)
+	p, e := Build(s, "upgrade", "tenderdash", "", pins(s, "tenderdash", "b"), time.Now())
+	if e != nil {
+		t.Fatal(e)
+	}
+	var mu sync.Mutex
+	var left []time.Duration
+	r.Remote = backendFunc(func(ctx context.Context, q Request) (Observation, error) {
+		at, ok := ctx.Deadline()
+		if !ok {
+			t.Error("a retire call without a deadline")
+		}
+		mu.Lock()
+		left = append(left, time.Until(at))
+		mu.Unlock()
+		return Observation{InstanceID: q.Target.InstanceID, Retired: &Retired{}}, nil
+	})
+	ctx, c := context.WithTimeout(context.Background(), time.Hour)
+	defer c()
+	r.retire(ctx, p)
+	if len(left) != len(s.Fleet.Targets) {
+		t.Fatal("not every host was asked:", len(left))
+	}
+	for _, d := range left {
+		if d > retireTimeout || d < retireTimeout-time.Minute {
+			t.Fatal("a host's deadline is not its own two minutes:", d)
+		}
+	}
+}
+
+type backendFunc func(context.Context, Request) (Observation, error)
+
+func (f backendFunc) Call(ctx context.Context, q Request) (Observation, error) { return f(ctx, q) }
 
 // Nothing is retired behind a deployment (it replaces no image) or behind a
 // plan reviewed under the preceding recipe (it was reviewed as removing nothing).

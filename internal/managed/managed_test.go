@@ -473,7 +473,7 @@ func TestCoreUpgradePermitsOnlyTenderdashSelfRestart(t *testing.T) {
 }
 func TestPreviousRecipePlanStaysResumable(t *testing.T) {
 	previous := "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d"
-	current := RecipeDigest() == "9fe5fa649c2dbefe20802f851c48d6013f700a728442032f58a0fe8bb60277a1"
+	current := RecipeDigest() == "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"
 	// The recipe before the preceding one is no longer admitted.
 	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted("dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308") || recipeAccepted(strings.Repeat("0", 64)) {
 		t.Fatal("recipe acceptance is not limited to this recipe and its pinned predecessor")

@@ -363,7 +363,7 @@ func Build(s Snapshot, operation, scope, previous string, images Images, now tim
 func recipeAccepted(digest string) bool {
 	return digest == RecipeDigest() ||
 		(digest == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d" &&
-			RecipeDigest() == "9fe5fa649c2dbefe20802f851c48d6013f700a728442032f58a0fe8bb60277a1")
+			RecipeDigest() == "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7")
 }
 
 var errMigrationRetired = errors.New("this plan carries the legacy-testnet-v5 migration, which is retired: no engine can run or resume it; make a plan without it")

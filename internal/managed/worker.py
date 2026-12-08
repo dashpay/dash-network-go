@@ -732,34 +732,46 @@ with open('/run/dashnet-managed.lock','a') as lock:
         A replacement takes an image out of service and nothing removes it, so
         every upgrade leaves the versions before it on the disk. Once this
         operation is complete here, an image goes when all of this holds: no
-        container on the host uses it, running or stopped; every name it has is
-        in a repository of this operation's images, the new ones or the ones
-        they replaced; and it is neither of those. What this operation replaced
-        stays, so one step back needs no pull. Nothing is forced: an image
-        Docker will not let go of is left and counted.
+        container on the host uses it, running or stopped; a registry can give
+        it back (it has a digest: one built or loaded here has none); every
+        name it has is in a repository this operation pinned an image of, or
+        the replaced container was created from; and it is neither a pinned
+        image nor one of those replaced. What this operation replaced stays, so
+        one step back needs no pull. Nothing is forced: an image Docker will
+        not let go of is left and counted, and so is what is still there when a
+        minute is up or the daemon stops answering.
         """
         self.owner();self.retired();pins=self.q['pins']
         marker=self.read('operation.json')
         require(marker and marker['id']==self.q['operationId'] and marker['phase']=='complete' and marker['pins']==pins
                 and marker['operation']=='upgrade' and not marker.get('migration'),'operation-not-complete')
-        repository=lambda name:name.split('@')[0]
+        def repository(name):
+            # A reference without its digest or tag, as Docker lists Docker Hub's: no registry or library prefix.
+            name=name.split('@')[0];head,colon,tail=name.rpartition(':')
+            if colon and '/' not in tail:name=head
+            for prefix in ['index.docker.io/','docker.io/','library/']:
+                if name.startswith(prefix):name=name[len(prefix):]
+            return name
         keep=set();repositories=set()
         for k,pin in pins.items():
             image=self.engine.image(pin);require(image is not None,'image-not-staged')
-            keep.add(image['Id'])
-            repositories.update(repository(d) for d in image.get('RepoDigests') or [] if d.split('@')[-1]==pin.split('@')[-1])
             replaced=marker['baseline']['components'][k]
-            keep.add(replaced['imageId']);repositories.update(repository(d) for d in replaced['digests'])
+            keep.update([image['Id'],replaced['imageId']]);repositories.add(repository(pin))
+            # A container created from an image ID names no repository.
+            if not re.fullmatch(r'(sha256:)?[0-9a-f]{12,64}',replaced['image']):repositories.add(repository(replaced['image']))
         for item in self.engine.call('GET','/containers/json?all=1'):
             c=self.engine.inspect(item['Id'])
             if c is not None:keep.add(c['Image'])
-        before=self.free();removed=left=0
+        before=self.free();removed=left=0;deadline=time.monotonic()+60
         for image in self.engine.call('GET','/images/json'):
-            names=[repository(d) for d in image.get('RepoDigests') or []]+[t.rsplit(':',1)[0] for t in image.get('RepoTags') or []]
-            if image['Id'] in keep or not names or not set(names)<=repositories:continue
+            digests=[repository(d) for d in image.get('RepoDigests') or [] if not d.startswith('<none>')]
+            names=digests+[repository(t) for t in image.get('RepoTags') or []]
+            if image['Id'] in keep or not digests or not set(names)<=repositories:continue
+            if time.monotonic()>deadline:left+=1;continue
             try:
-                self.engine.call('DELETE','/images/'+urllib.parse.quote(image['Id'],safe=''));removed+=1
+                self.engine.call('DELETE','/images/'+urllib.parse.quote(image['Id'],safe=''),timeout=30);removed+=1
             except Failure:left+=1
+            except (OSError,http.client.HTTPException):left+=1;deadline=0
         return dict(instanceId=self.t['instanceId'],retired=dict(images=removed,left=left,freedBytes=max(0,self.free()-before)))
 
     def join_profile(self):

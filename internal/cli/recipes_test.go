@@ -28,7 +28,7 @@ func TestRecipeDigestsChangeOnlyOnPurpose(t *testing.T) {
 		"upgrade (worker.py, observer.py, upgrade.py)": {node.UpgradeDigest(), "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380"},
 		"mining (worker.py, observer.py, mining.py)":   {node.MiningDigest(), "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b"},
 		"join (worker.py, join.py)":                    {node.JoinRecipeDigest(), "ca2ef154be00e8109b9d7f7838962b9df42ff06ced3ba58813250e3478041c0e"},
-		"managed (managed/worker.py)":                  {managed.RecipeDigest(), "9fe5fa649c2dbefe20802f851c48d6013f700a728442032f58a0fe8bb60277a1"},
+		"managed (managed/worker.py)":                  {managed.RecipeDigest(), "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"},
 		"seed TLS (seedtls/worker.py, renew.py)":       {seedtls.RecipeDigest(), "d7c68b0e8996ea480fa6f5b6dc2fe87a901f05ad24794778eb7de233fe2b68a9"},
 	} {
 		if pair[0] != pair[1] {

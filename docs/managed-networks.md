@@ -21,7 +21,7 @@ that the native devnet creator originally made them.
   [Reviewed rollout controls](upgrades.md#reviewed-rollout-controls));
   preserves unselected workloads, configuration and existing mounts. Whole-fleet
   health, protocol, identities and quorum availability gate further withdrawals.
-  Once the upgrade is complete, each host it replaced something on removes the
+  Once the upgrade is complete, each host it pinned images for removes the
   images earlier upgrades left there (see [Images after an upgrade](#images-after-an-upgrade)).
 - `managed-deploy`: starts captured, stopped workloads with the **same images**.
   This is existing-state deployment/recovery, **not new-node provisioning**.
@@ -130,30 +130,51 @@ versions nothing runs: on the testnet evonodes in December 2026 that was 4 to
 their 80% alarm.
 
 When a `managed-upgrade` is complete and journaled so, the runner asks every
-host the plan replaced something on to retire those images (the host worker's
-`retire` action). The host removes an image only when all of this holds:
+host the plan pinned images for to retire them (the host worker's `retire`
+action). The host removes an image only when all of this holds:
 
 - no container on the host uses it, running or stopped;
-- every name it has is in a repository of this upgrade's images, the new ones
-  or the ones they replaced. An image somebody also tagged under another name,
+- a registry can give it back: it has a digest. An image built or loaded on
+  the host has none and is left;
+- every name it has is in a repository the upgrade names: one it pinned an
+  image of, or the one a replaced container was created from. An image
+  somebody also tagged under another name, an image known only under a mirror,
   an image of a component the upgrade did not touch, and an image of another
   repository altogether are left alone;
 - it is neither an image this upgrade put in service nor one it replaced. What
   was just replaced stays, so going one step back needs no pull.
 
+So "left by earlier upgrades" means: any unused image of those repositories
+that a registry still has. One somebody pulled by hand into such a repository
+and runs nothing from goes as well, and can be pulled again.
+
 Removal is never forced: an image Docker will not let go of is left and
-counted. The host answers with how many images went, how many were left and
-what the disk gained, and the runner reports one line per host:
+counted. A host gives itself one minute and stops asking a daemon that stops
+answering; what is still there is counted as left, and the next completed
+upgrade continues. The host answers with how many images went, how many were
+left and what the disk gained (measured on the filesystem, which the node's
+data shares, so approximate), and the runner reports one line per host:
 
 ```
-managed images hp-masternode-17: 6 superseded removed, 0 left, 5211 MB freed
+managed images hp-masternode-17: 6 removed, 0 left, about 5211 MB freed
 ```
 
-Retiring cannot fail or reopen an upgrade. A host that refuses, cannot be
-reached or does not answer within three minutes keeps its images, and its line
-says so (`left in place: …`); the next completed upgrade on it tries again. A
-deployment retires nothing (it replaces no image). So does a plan that was
-reviewed under the preceding recipe: it was reviewed as an operation that
+Retiring cannot fail or reopen an upgrade; it only reports:
+
+- `left in place: <reason>`: the host refused and removed nothing (it is busy
+  with another call, or this upgrade is not complete on it).
+- `not confirmed: <reason>`: the host could not be reached, or did not answer
+  within two minutes. A host that had started carries on by itself for the
+  rest of its minute, so some images may be gone all the same.
+
+Hosts are asked up to sixteen at a time, whatever the plan's rollout
+concurrency, since no service is touched. The network's claim is held while
+they are, for ten minutes at most, so a plan made right after an upgrade may
+have to wait that long; a runner killed in that window leaves the claim to
+`managed-unlock`, as one killed during the upgrade does.
+
+A deployment retires nothing (it replaces no image). Neither does a plan that
+was reviewed under the preceding recipe: it was reviewed as an operation that
 removes nothing.
 
 Not covered: images of repositories no upgrade names any more (a component
