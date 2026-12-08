@@ -3,6 +3,8 @@
 Docker's effective container configuration stays on its owning host. Enrollment
 adds private recovery records only. Image replacements preserve exact mounts,
 network attachments, command/env and published ports; there is no inferred rollback.
+After a completed upgrade the images of earlier ones are removed (retire): never
+one a container uses, never one this upgrade put in or took out of service.
 """
 import copy
 import datetime
@@ -718,6 +720,48 @@ with open('/run/dashnet-managed.lock','a') as lock:
         marker['phase']='complete';self.atomic('operation.json',marker)
         return actual
 
+    def free(self):
+        # What the filesystem under Docker's data has left: only the figure reported.
+        try:
+            s=os.statvfs(self.engine.call('GET','/info')['DockerRootDir']);return s.f_bavail*s.f_frsize
+        except (OSError,KeyError,TypeError):return 0
+
+    def retire(self):
+        """Remove the images that earlier replacements left on this host.
+
+        A replacement takes an image out of service and nothing removes it, so
+        every upgrade leaves the versions before it on the disk. Once this
+        operation is complete here, an image goes when all of this holds: no
+        container on the host uses it, running or stopped; every name it has is
+        in a repository of this operation's images, the new ones or the ones
+        they replaced; and it is neither of those. What this operation replaced
+        stays, so one step back needs no pull. Nothing is forced: an image
+        Docker will not let go of is left and counted.
+        """
+        self.owner();self.retired();pins=self.q['pins']
+        marker=self.read('operation.json')
+        require(marker and marker['id']==self.q['operationId'] and marker['phase']=='complete' and marker['pins']==pins
+                and marker['operation']=='upgrade' and not marker.get('migration'),'operation-not-complete')
+        repository=lambda name:name.split('@')[0]
+        keep=set();repositories=set()
+        for k,pin in pins.items():
+            image=self.engine.image(pin);require(image is not None,'image-not-staged')
+            keep.add(image['Id'])
+            repositories.update(repository(d) for d in image.get('RepoDigests') or [] if d.split('@')[-1]==pin.split('@')[-1])
+            replaced=marker['baseline']['components'][k]
+            keep.add(replaced['imageId']);repositories.update(repository(d) for d in replaced['digests'])
+        for item in self.engine.call('GET','/containers/json?all=1'):
+            c=self.engine.inspect(item['Id'])
+            if c is not None:keep.add(c['Image'])
+        before=self.free();removed=left=0
+        for image in self.engine.call('GET','/images/json'):
+            names=[repository(d) for d in image.get('RepoDigests') or []]+[t.rsplit(':',1)[0] for t in image.get('RepoTags') or []]
+            if image['Id'] in keep or not names or not set(names)<=repositories:continue
+            try:
+                self.engine.call('DELETE','/images/'+urllib.parse.quote(image['Id'],safe=''));removed+=1
+            except Failure:left+=1
+        return dict(instanceId=self.t['instanceId'],retired=dict(images=removed,left=left,freedBytes=max(0,self.free()-before)))
+
     def join_profile(self):
         selected,_=self.containers();require('core' in selected,'source-core-required')
         core=selected['core'];require(core['State']['Running'],'source-core-stopped')
@@ -743,7 +787,7 @@ with open('/run/dashnet-managed.lock','a') as lock:
         return dict(instanceId=self.t['instanceId'],join=j)
 
     def execute(self):
-        require(self.q['action'] in ['observe','join-profile','enroll','stage','apply','mining_pause','mining_status','mining_renew','mining_resume'],'action-refused')
+        require(self.q['action'] in ['observe','join-profile','enroll','stage','apply','retire','mining_pause','mining_status','mining_renew','mining_resume'],'action-refused')
         self.identity()
         if self.engine is None:self.engine=Engine()
         if self.q['action']=='observe':return self.observe()

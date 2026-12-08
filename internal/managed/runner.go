@@ -316,7 +316,9 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 	}
 
 	if p.Rollout != nil {
-		err = r.executeRollout(ctx, p, &record, save)
+		if err = r.executeRollout(ctx, p, &record, save); err == nil && record.Phase == "complete" {
+			r.retire(ctx, p)
+		}
 		return
 	}
 	targets := slices.Clone(f.Targets)
@@ -398,7 +400,9 @@ func (r Runner) Execute(ctx context.Context, p Plan) (record Record, err error) 
 	}
 	record.Phase = "complete"
 	record.LastError = ""
-	err = save()
+	if err = save(); err == nil {
+		r.retire(ctx, p)
+	}
 	return
 }
 func (r Runner) verify(ctx context.Context, p Plan, record Record) error {

@@ -140,6 +140,10 @@ func (b *backend) Call(ctx context.Context, q Request) (Observation, error) {
 		}
 		b.nodes[q.Target.Name] = o
 	}
+	if q.Action == "retire" {
+		// What a host answers: its identity and what it removed, nothing stored.
+		o = Observation{InstanceID: o.InstanceID, Retired: &Retired{Images: 2, Left: 1, FreedBytes: 3 << 20}}
+	}
 	if b.after != nil {
 		if e := b.after(q); e != nil {
 			return Observation{}, e
@@ -468,10 +472,10 @@ func TestCoreUpgradePermitsOnlyTenderdashSelfRestart(t *testing.T) {
 	}
 }
 func TestPreviousRecipePlanStaysResumable(t *testing.T) {
-	previous := "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308"
-	current := RecipeDigest() == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d"
+	previous := "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d"
+	current := RecipeDigest() == "9fe5fa649c2dbefe20802f851c48d6013f700a728442032f58a0fe8bb60277a1"
 	// The recipe before the preceding one is no longer admitted.
-	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted("c699cb84115ba5008933d5e816e1e64dce71317b0ada10785d73d4791e3fe639") || recipeAccepted(strings.Repeat("0", 64)) {
+	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted("dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308") || recipeAccepted(strings.Repeat("0", 64)) {
 		t.Fatal("recipe acceptance is not limited to this recipe and its pinned predecessor")
 	}
 	// A plan the preceding executor made is run, and resumed, by this one.

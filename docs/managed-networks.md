@@ -21,6 +21,8 @@ that the native devnet creator originally made them.
   [Reviewed rollout controls](upgrades.md#reviewed-rollout-controls));
   preserves unselected workloads, configuration and existing mounts. Whole-fleet
   health, protocol, identities and quorum availability gate further withdrawals.
+  Once the upgrade is complete, each host it replaced something on removes the
+  images earlier upgrades left there (see [Images after an upgrade](#images-after-an-upgrade)).
 - `managed-deploy`: starts captured, stopped workloads with the **same images**.
   This is existing-state deployment/recovery, **not new-node provisioning**.
   Restoring stopped hosts does not wait for fleet quorum between each start; the
@@ -118,6 +120,44 @@ snapshot and exact plan/binary for an interrupted operation. A separate
 `managed-plan --operation deploy` takes no image overrides and is executed with
 `managed-deploy`; it restores previously captured containers after an intended
 stop. It cannot bootstrap an uncaptured empty machine.
+
+## Images after an upgrade
+
+A replacement takes an image out of service and leaves it on the host's disk.
+Nothing else removes it, so a node that is upgraded often fills its disk with
+versions nothing runs: on the testnet evonodes in December 2026 that was 4 to
+8 GB a node, 52 to 67 images against 9 in use, enough to keep 50 GB roots at
+their 80% alarm.
+
+When a `managed-upgrade` is complete and journaled so, the runner asks every
+host the plan replaced something on to retire those images (the host worker's
+`retire` action). The host removes an image only when all of this holds:
+
+- no container on the host uses it, running or stopped;
+- every name it has is in a repository of this upgrade's images, the new ones
+  or the ones they replaced. An image somebody also tagged under another name,
+  an image of a component the upgrade did not touch, and an image of another
+  repository altogether are left alone;
+- it is neither an image this upgrade put in service nor one it replaced. What
+  was just replaced stays, so going one step back needs no pull.
+
+Removal is never forced: an image Docker will not let go of is left and
+counted. The host answers with how many images went, how many were left and
+what the disk gained, and the runner reports one line per host:
+
+```
+managed images hp-masternode-17: 6 superseded removed, 0 left, 5211 MB freed
+```
+
+Retiring cannot fail or reopen an upgrade. A host that refuses, cannot be
+reached or does not answer within three minutes keeps its images, and its line
+says so (`left in place: …`); the next completed upgrade on it tries again. A
+deployment retires nothing (it replaces no image). So does a plan that was
+reviewed under the preceding recipe: it was reviewed as an operation that
+removes nothing.
+
+Not covered: images of repositories no upgrade names any more (a component
+that was renamed or dropped) stay until someone removes them by hand.
 
 ## What is preserved, and where secrets stay
 

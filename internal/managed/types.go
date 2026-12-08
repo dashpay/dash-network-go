@@ -171,9 +171,17 @@ type MigrationReceipt struct {
 	After       string `json:"after"`
 }
 
+// Retired is what a host removed of the images earlier upgrades left on it:
+// how many went, how many Docker would not let go of, and what the disk gained.
+type Retired struct {
+	Images     int   `json:"images"`
+	Left       int   `json:"left"`
+	FreedBytes int64 `json:"freedBytes"`
+}
 type Observation struct {
 	Mining          *MiningReceipt       `json:"mining,omitempty"`
 	Migration       *MigrationReceipt    `json:"migration,omitempty"`
+	Retired         *Retired             `json:"retired,omitempty"`
 	Join            *node.CoreJoin       `json:"join,omitempty"`
 	InstanceID      string               `json:"instanceId"`
 	At              time.Time            `json:"at"`
@@ -343,22 +351,19 @@ func Build(s Snapshot, operation, scope, previous string, images Images, now tim
 // plans reviewed before the engine was switched can still be run, and an
 // operation interrupted before the switch resumes under the plan it journaled.
 //
-// For such a plan the two recipes do the same thing: observe, enroll, stage
-// and apply send Docker the same requests and write the same operation.json.
-// This recipe differs in what it no longer does and in the miner lease:
-//   - The legacy testnet v5 file migration is gone, with the "admit" action
-//     only it used. An observation no longer reads the host's operation
-//     record, so a record that migration left no longer fails it; a request
-//     for the migration, and an apply over a migration left unfinished, are
-//     refused by name.
-//   - A mining pause arms its watchdog before it is recorded, and a pause
-//     past its lease is restored the way its watchdog would have.
+// For such a plan the two recipes do the same thing: the code of every action
+// the preceding recipe has is unchanged in this one, so observe, enroll,
+// stage, apply and the mining calls send Docker the same requests and write
+// the same records. This recipe adds one action, "retire", which
+// removes the images earlier upgrades left on a host. A plan of the preceding
+// recipe was reviewed as an operation that removes nothing, and it stays one:
+// the runner retires only behind a plan made under this recipe (retire.go).
 //
 // Both digests are pinned, so the allowance ends with this recipe.
 func recipeAccepted(digest string) bool {
 	return digest == RecipeDigest() ||
-		(digest == "dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308" &&
-			RecipeDigest() == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d")
+		(digest == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d" &&
+			RecipeDigest() == "9fe5fa649c2dbefe20802f851c48d6013f700a728442032f58a0fe8bb60277a1")
 }
 
 var errMigrationRetired = errors.New("this plan carries the legacy-testnet-v5 migration, which is retired: no engine can run or resume it; make a plan without it")

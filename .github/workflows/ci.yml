@@ -135,7 +135,13 @@ jobs:
           before=$(docker image inspect busybox:1.36.1 --format '{{index .RepoDigests 0}}')
           docker pull busybox:1.37.0
           after=$(docker image inspect busybox:1.37.0 --format '{{index .RepoDigests 0}}')
-          sudo env MANAGED_FROM="$before" MANAGED_TO="$after" DASHNET_DISPOSABLE_CI=1 python3 internal/managed/testdata/contract.py
+          # For retiring: a version before both that nothing runs, and an image
+          # of another repository that must be left alone.
+          docker pull busybox:1.35.0
+          earlier=$(docker image inspect busybox:1.35.0 --format '{{index .RepoDigests 0}}')
+          docker pull hello-world:linux
+          stranger=$(docker image inspect hello-world:linux --format '{{index .RepoDigests 0}}')
+          sudo env MANAGED_FROM="$before" MANAGED_TO="$after" MANAGED_EARLIER="$earlier" MANAGED_STRANGER="$stranger" DASHNET_DISPOSABLE_CI=1 python3 internal/managed/testdata/contract.py
 
   binaries:
     runs-on: ubuntu-latest

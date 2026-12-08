@@ -125,7 +125,23 @@ def main():
             assert run(['docker','exec',names['tenderdash'],'cat','/anonymous/sentinel'])==b'anonymous-state'
             repeated=w.execute()
             assert repeated['components']==result['components'],'replay restarted dependency twice'
-            print('Existing-state enrollment, exact Engine image replacement, stop/remove/create interruption, lost start response, same-image deployment and persistent state preservation passed.')
+            # Retiring behind the completed upgrade, against Docker's own rules
+            # for removing an image: an earlier version of the same repository
+            # that nothing runs goes (it has a tag and a digest, as a pulled
+            # image does). What runs, what this upgrade replaced (Core and the
+            # companion still run it) and an image of another repository stay.
+            earlier,stranger=os.environ['MANAGED_EARLIER'],os.environ['MANAGED_STRANGER']
+            assert engine.image(earlier) and engine.image(stranger),'retire fixture images are not on the host'
+            q.update(action='retire');retired=w.execute()['retired']
+            assert retired['images']>=1 and engine.image(earlier) is None,'an earlier version nothing runs was left: '+json.dumps(retired)
+            assert engine.image(before) and engine.image(after) and engine.image(stranger),'retiring removed an image in use, just replaced or not its own'
+            assert w.observe()['components']==result['components'],'retiring touched containers'
+            assert w.execute()['retired']['images']==0,'a second retire found more to remove'
+            q.update(operationId='e'*64)
+            try:w.execute()
+            except worker.Failure as e:assert str(e)=='operation-not-complete'
+            else:raise AssertionError('retire behind an operation this host never completed')
+            print('Existing-state enrollment, exact Engine image replacement, stop/remove/create interruption, lost start response, same-image deployment, persistent state preservation and retiring superseded images passed.')
         finally:
             for name in [*names.values(),companion]:
                 subprocess.run(['docker','rm','-f',name],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
