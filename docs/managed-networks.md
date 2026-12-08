@@ -21,6 +21,8 @@ that the native devnet creator originally made them.
   [Reviewed rollout controls](upgrades.md#reviewed-rollout-controls));
   preserves unselected workloads, configuration and existing mounts. Whole-fleet
   health, protocol, identities and quorum availability gate further withdrawals.
+  Once the upgrade is complete, each host it pinned images for removes the
+  images earlier upgrades left there (see [Images after an upgrade](#images-after-an-upgrade)).
 - `managed-deploy`: starts captured, stopped workloads with the **same images**.
   This is existing-state deployment/recovery, **not new-node provisioning**.
   Restoring stopped hosts does not wait for fleet quorum between each start; the
@@ -118,6 +120,65 @@ snapshot and exact plan/binary for an interrupted operation. A separate
 `managed-plan --operation deploy` takes no image overrides and is executed with
 `managed-deploy`; it restores previously captured containers after an intended
 stop. It cannot bootstrap an uncaptured empty machine.
+
+## Images after an upgrade
+
+A replacement takes an image out of service and leaves it on the host's disk.
+Nothing else removes it, so a node that is upgraded often fills its disk with
+versions nothing runs: on the testnet evonodes in December 2026 that was 4 to
+8 GB a node, 52 to 67 images against 9 in use, enough to keep 50 GB roots at
+their 80% alarm.
+
+When a `managed-upgrade` is complete and journaled so, the runner asks every
+host the plan pinned images for to retire them (the host worker's `retire`
+action). The host removes an image only when all of this holds:
+
+- no container on the host uses it, running or stopped;
+- a registry can give it back: it has a digest. An image built or loaded on
+  the host has none and is left;
+- every name it has is in a repository the upgrade names: one it pinned an
+  image of, or the one a replaced container was created from. An image
+  somebody also tagged under another name, an image known only under a mirror,
+  an image of a component the upgrade did not touch, and an image of another
+  repository altogether are left alone;
+- it is neither an image this upgrade put in service nor one it replaced. What
+  was just replaced stays, so going one step back needs no pull.
+
+So "left by earlier upgrades" means: any unused image of those repositories
+that a registry still has. One somebody pulled by hand into such a repository
+and runs nothing from goes as well, and can be pulled again.
+
+Removal is never forced: an image Docker will not let go of is left and
+counted. A host gives itself one minute and stops asking a daemon that stops
+answering; what is still there is counted as left, and the next completed
+upgrade continues. The host answers with how many images went, how many were
+left and what the disk gained (measured on the filesystem, which the node's
+data shares, so approximate), and the runner reports one line per host:
+
+```
+managed images hp-masternode-17: 6 removed, 0 left, about 5211 MB freed
+```
+
+Retiring cannot fail or reopen an upgrade; it only reports:
+
+- `left in place: <reason>`: the host refused and removed nothing (it is busy
+  with another call, or this upgrade is not complete on it).
+- `not confirmed: <reason>`: the host could not be reached, or did not answer
+  within two minutes. A host that had started carries on by itself for the
+  rest of its minute, so some images may be gone all the same.
+
+Hosts are asked up to sixteen at a time, whatever the plan's rollout
+concurrency, since no service is touched. The network's claim is held while
+they are, for ten minutes at most, so a plan made right after an upgrade may
+have to wait that long; a runner killed in that window leaves the claim to
+`managed-unlock`, as one killed during the upgrade does.
+
+A deployment retires nothing (it replaces no image). Neither does a plan that
+was reviewed under the preceding recipe: it was reviewed as an operation that
+removes nothing.
+
+Not covered: images of repositories no upgrade names any more (a component
+that was renamed or dropped) stay until someone removes them by hand.
 
 ## What is preserved, and where secrets stay
 

@@ -53,9 +53,10 @@ class Engine:
         else: raise AssertionError(path)
 
 
-def host(root):
+def host(root, pin=lambda generation, component: generation + '-' + component):
     """An enrolled validator with Core, Drive, Tenderdash and DAPI, and a
-    reviewed plan that replaces the three Platform images."""
+    reviewed plan that replaces the three Platform images. `pin` names the
+    image of a generation ('old' runs, 'new' is the plan's) of a component."""
     core = root / 'dash.conf'
     core.write_bytes(b'rpcwhitelist=drive_consensus:keep\n[test]\nport=19999\n')
     td = root / 'config.toml'
@@ -70,19 +71,19 @@ def host(root):
     }
     q = dict(fleet=dict(metadata=dict(name='testnet'), chainType='testnet'), fleetId='fixture', operation='upgrade', operationId='a' * 64,
              target=dict(containers={k: k for k in selected}, instanceId='i-00000001', architecture='amd64'),
-             pins=dict(drive='new-drive', tenderdash='new-tenderdash', dapi='new-dapi'))
+             pins={c: pin('new', c) for c in ['drive', 'tenderdash', 'dapi']})
     worker = w.Worker(q, root=root / 'journal')
     engine = Engine()
     for component, c in selected.items():
         for m in c['Mounts']: m.update(RW=False, Mode='ro')
         # Realized database volume and its name must survive every create.
         c['Mounts'].append(dict(Type='volume', Name=component + '-existing-data', Destination='/data', RW=True, Mode=''))
-        c.update(Id=hashlib.sha256(component.encode()).hexdigest(), Name='/' + component, Image='old-' + component,
+        c.update(Id=hashlib.sha256(component.encode()).hexdigest(), Name='/' + component, Image=pin('old', component),
                  State=dict(Running=True, StartedAt='old'), RestartCount=0, HostConfig=dict(NetworkMode='host'), NetworkSettings=dict(Networks={}))
-        c.setdefault('Config', {}).update(Image='old-' + component)
+        c.setdefault('Config', {}).update(Image=pin('old', component))
         for generation in ['old', 'new']:
-            pin = generation + '-' + component
-            engine.images[pin] = dict(Id=pin, Architecture='amd64', Os='linux', RepoDigests=[pin])
+            name = pin(generation, component)
+            engine.images[name] = dict(Id=name, Architecture='amd64', Os='linux', RepoDigests=[name])
         engine.containers[component] = copy.deepcopy(c)
     engine.originals = copy.deepcopy(engine.containers)
     worker.engine = engine

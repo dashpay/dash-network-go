@@ -84,11 +84,16 @@ func (r Remote) Call(ctx context.Context, q Request) (Observation, error) {
 		if q.Migration == nil || !q.Migration.ReadinessDriven || q.Migration.Kind != LegacyTestnetV5 || q.Fleet.ChainType != "testnet" || q.Target.Role != "core" || !slices.Contains(q.Migration.Miners, q.Target.Name) || q.Expected == nil || !digestRE.MatchString(q.OperationID) || q.Operation != "upgrade" {
 			return Observation{}, errors.New("explicit plan-bound testnet mining policy required")
 		}
-	case "stage", "apply":
+	case "stage", "apply", "retire":
 		// The lease policy belongs to mining calls alone: the worker refuses a
 		// replacement that carries one (the migration it once named is retired).
-		if q.Migration != nil || !digestRE.MatchString(q.OperationID) || q.Expected == nil || (q.Operation != "deploy" && q.Operation != "upgrade") {
+		if q.Migration != nil || !digestRE.MatchString(q.OperationID) || (q.Expected == nil && q.Action != "retire") || (q.Operation != "deploy" && q.Operation != "upgrade") {
 			return Observation{}, errors.New("reviewed operation required")
+		}
+		// Images are retired only behind an upgrade that names what it put in
+		// service; the host checks that the upgrade is complete there.
+		if q.Action == "retire" && (q.Operation != "upgrade" || len(q.Pins) == 0) {
+			return Observation{}, errors.New("completed upgrade required")
 		}
 		for c, pin := range q.Pins {
 			if q.Target.Containers[c] == "" || !validPin(pin) {

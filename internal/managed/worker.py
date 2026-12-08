@@ -3,6 +3,8 @@
 Docker's effective container configuration stays on its owning host. Enrollment
 adds private recovery records only. Image replacements preserve exact mounts,
 network attachments, command/env and published ports; there is no inferred rollback.
+After a completed upgrade the images of earlier ones are removed (retire): never
+one a container uses, never one this upgrade put in or took out of service.
 """
 import copy
 import datetime
@@ -718,6 +720,60 @@ with open('/run/dashnet-managed.lock','a') as lock:
         marker['phase']='complete';self.atomic('operation.json',marker)
         return actual
 
+    def free(self):
+        # What the filesystem under Docker's data has left: only the figure reported.
+        try:
+            s=os.statvfs(self.engine.call('GET','/info')['DockerRootDir']);return s.f_bavail*s.f_frsize
+        except (OSError,KeyError,TypeError):return 0
+
+    def retire(self):
+        """Remove the images that earlier replacements left on this host.
+
+        A replacement takes an image out of service and nothing removes it, so
+        every upgrade leaves the versions before it on the disk. Once this
+        operation is complete here, an image goes when all of this holds: no
+        container on the host uses it, running or stopped; a registry can give
+        it back (it has a digest: one built or loaded here has none); every
+        name it has is in a repository this operation pinned an image of, or
+        the replaced container was created from; and it is neither a pinned
+        image nor one of those replaced. What this operation replaced stays, so
+        one step back needs no pull. Nothing is forced: an image Docker will
+        not let go of is left and counted, and so is what is still there when a
+        minute is up or the daemon stops answering.
+        """
+        self.owner();self.retired();pins=self.q['pins']
+        marker=self.read('operation.json')
+        require(marker and marker['id']==self.q['operationId'] and marker['phase']=='complete' and marker['pins']==pins
+                and marker['operation']=='upgrade' and not marker.get('migration'),'operation-not-complete')
+        def repository(name):
+            # A reference without its digest or tag, as Docker lists Docker Hub's: no registry or library prefix.
+            name=name.split('@')[0];head,colon,tail=name.rpartition(':')
+            if colon and '/' not in tail:name=head
+            for prefix in ['index.docker.io/','docker.io/','library/']:
+                if name.startswith(prefix):name=name[len(prefix):]
+            return name
+        keep=set();repositories=set()
+        for k,pin in pins.items():
+            image=self.engine.image(pin);require(image is not None,'image-not-staged')
+            replaced=marker['baseline']['components'][k]
+            keep.update([image['Id'],replaced['imageId']]);repositories.add(repository(pin))
+            # A container created from an image ID names no repository.
+            if not re.fullmatch(r'(sha256:)?[0-9a-f]{12,64}',replaced['image']):repositories.add(repository(replaced['image']))
+        for item in self.engine.call('GET','/containers/json?all=1'):
+            c=self.engine.inspect(item['Id'])
+            if c is not None:keep.add(c['Image'])
+        before=self.free();removed=left=0;deadline=time.monotonic()+60
+        for image in self.engine.call('GET','/images/json'):
+            digests=[repository(d) for d in image.get('RepoDigests') or [] if not d.startswith('<none>')]
+            names=digests+[repository(t) for t in image.get('RepoTags') or []]
+            if image['Id'] in keep or not digests or not set(names)<=repositories:continue
+            if time.monotonic()>deadline:left+=1;continue
+            try:
+                self.engine.call('DELETE','/images/'+urllib.parse.quote(image['Id'],safe=''),timeout=30);removed+=1
+            except Failure:left+=1
+            except (OSError,http.client.HTTPException):left+=1;deadline=0
+        return dict(instanceId=self.t['instanceId'],retired=dict(images=removed,left=left,freedBytes=max(0,self.free()-before)))
+
     def join_profile(self):
         selected,_=self.containers();require('core' in selected,'source-core-required')
         core=selected['core'];require(core['State']['Running'],'source-core-stopped')
@@ -743,7 +799,7 @@ with open('/run/dashnet-managed.lock','a') as lock:
         return dict(instanceId=self.t['instanceId'],join=j)
 
     def execute(self):
-        require(self.q['action'] in ['observe','join-profile','enroll','stage','apply','mining_pause','mining_status','mining_renew','mining_resume'],'action-refused')
+        require(self.q['action'] in ['observe','join-profile','enroll','stage','apply','retire','mining_pause','mining_status','mining_renew','mining_resume'],'action-refused')
         self.identity()
         if self.engine is None:self.engine=Engine()
         if self.q['action']=='observe':return self.observe()
