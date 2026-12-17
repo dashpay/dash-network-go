@@ -24,18 +24,19 @@ func UpgradeDigest() string {
 // UpgradeRecipeCompatible permits a plan of the preceding binary, so an
 // upgrade it began or only reviewed is carried on by this one without
 // rebinding the plan or relaxing its content hash. Both recipes journal the
-// same steps in the same upgrade.json, and render and fingerprint a node
-// alike. This one differs in what a resume repairs and waits for: a Core
-// replacement that left Core's Tor behind is converged instead of skipped,
-// Drive without a network address yet is waited for, and the node recipe's
-// own changes (RecipeCompatible). All three recipes are pinned, so the
-// admission ends by itself with the next change to any of them.
+// same steps in the same upgrade.json, and render, fingerprint and replace a
+// node alike. This one differs in one refusal: a Core rollout that has not
+// begun on a node is refused there when it would take a devnet from a Core
+// before 24.1 onto 24.1 or later (upgrade.py, DEVNET_RULES_FROM). A plan of
+// the preceding binary for such a rollout is refused at staging, as intended;
+// every other plan runs as it would have. Both recipes are pinned, so the
+// admission ends by itself with the next change to either.
 func UpgradeRecipeCompatible(digest string) bool {
 	if digest == UpgradeDigest() {
 		return true
 	}
-	return digest == "5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794" &&
-		UpgradeDigest() == "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380"
+	return digest == "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380" &&
+		UpgradeDigest() == "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8"
 }
 
 type ImageChange struct {

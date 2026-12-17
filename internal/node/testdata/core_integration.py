@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 import time
 from test_worker import worker, request
+from test_upgrade import Upgrade
 
 
 class Disposable(worker.Worker):
@@ -45,6 +46,12 @@ def main():
         try:
             call("inspect")
             first = call("core-start")["core"]
+            # A Core rollout asks each image for its version before it replaces
+            # anything (upgrade.py, DEVNET_RULES_FROM). Ask this real image the
+            # same way, and compare with what the node it started says of itself.
+            version = Upgrade.core_version(w, image)
+            assert w.rpc("getnetworkinfo")["subversion"].startswith("/Dash Core:%d.%d." % version), version
+            print("core-version passed", flush=True)
             wallet = call("wallet")
             q["sporkAddress"] = wallet["sporkAddress"]
             call("core-finalize")
