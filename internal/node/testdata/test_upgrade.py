@@ -27,6 +27,8 @@ class Host(fakehost.FakeHost, Upgrade):
         # Quorum members still unverified after each dkgstatus call (the last repeats).
         self.links, self.valid = [set()], {'m1', 'm2', 'm3'}
         self.core_template = ''
+        # What `dashd -version` prints first, by image; any other image is 24.0.7.
+        self.core_versions = {}
 
     def fake_render(self, stage, d):
         super().fake_render(stage, d)
@@ -71,6 +73,10 @@ class Host(fakehost.FakeHost, Upgrade):
         raise AssertionError('unexpected rpc ' + method)
 
     def docker(self, *args, timeout=120, env=None):
+        if args[0] == 'run' and args[-1] == '-version':
+            self.commands.append(args)
+            assert args[1:-2] == ('--rm', '--network', 'none', '--pull', 'never', '--entrypoint', 'dashd'), args
+            return (self.core_versions.get(args[-2], 'Dash Core version v24.0.7') + '\nCopyright (C) 2014-2026 The Dash Core developers\n').encode()
         if self.lose and args[0] == 'compose' and 'up' in args and self.lose in args:
             self.lose = None
             super().docker(*args, timeout=timeout, env=env)
@@ -393,6 +399,57 @@ class CoreUpgradeTests(unittest.TestCase):
             change(u, 'core', core=pin('core-2'), drive=pin('drive-2'))
             with self.assertRaisesRegex(worker.Failure, 'core-upgrade-scope'):
                 u.execute()
+
+    def test_a_devnet_begun_before_core_24_1_is_not_rolled_onto_it(self):
+        """Core 24.1 buries v24 at height 2 on a devnet and signs its sporks
+        differently: it rejects the chain and the sporks an older Core made
+        there. The rollout is refused at staging, on every role, before any
+        service is withdrawn; a patch release and a rollout within 24.1 go on."""
+        for role in ['validator', 'wallet']:
+            for action in ['upgrade-stage', 'upgrade-apply']:
+                with self.subTest(role=role, action=action), tempfile.TemporaryDirectory() as tmp:
+                    u = deployed(tmp, role)
+                    change(u, 'core', core=pin('core-2'))
+                    u.core_versions[pin('core-2')] = 'Dash Core version v24.1.0-rc.2'
+                    u.q['action'] = action
+                    before = u.ids()
+                    with self.assertRaisesRegex(worker.Failure, '^core-upgrade-devnet-rules-changed$'):
+                        u.execute()
+                    self.assertEqual(u.ids(), before, 'no container replaced')
+                    self.assertTrue(all(c['State']['Running'] for c in u.containers.values()), 'nothing withdrawn')
+                    self.assertIsNone(u.read('upgrade.json'), 'nothing journaled')
+        for old, new in [('Dash Core version v24.0.6', 'Dash Core version v24.0.7'),
+                         ('Dash Core Daemon version v23.1.2', 'Dash Core version v24.0.7'),
+                         ('Dash Core version v24.1.0-rc.2', 'Dash Core version v24.1.0'),
+                         ('Dash Core version v24.1.0', 'Dash Core version v25.0.0')]:
+            with self.subTest(old=old, new=new), tempfile.TemporaryDirectory() as tmp:
+                u = deployed(tmp)
+                change(u, 'core', core=pin('core-2'))
+                u.core_versions = {u.q['upgrade']['from']['core']: old, pin('core-2'): new}
+                u.execute()
+                self.assertEqual(u.service_container('core')['Image'], 'image-' + pin('core-2'))
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            change(u, 'core', core=pin('core-2'))
+            u.core_versions[pin('core-2')] = 'dashd: no version here'
+            before = u.ids()
+            with self.assertRaisesRegex(worker.Failure, '^core-version-unknown$'):
+                u.execute()
+            self.assertEqual(u.ids(), before, 'a Core that does not name its version replaces nothing')
+
+    def test_a_resumed_core_replacement_is_not_asked_again(self):
+        """The refusal belongs to a rollout that has not begun. One that was
+        journaled is carried through: its Core may already be the new one."""
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            change(u, 'core', core=pin('core-2'))
+            u.lose = 'core'
+            with self.assertRaises(worker.Failure):
+                u.execute()
+            u.commands = []
+            u.execute()
+            self.assertFalse(any(c[0] == 'run' and c[-1] == '-version' for c in u.commands))
+            self.assertEqual(u.read('upgrade.json')['step'], 'done')
 
     def test_validator_core_stops_only_in_the_quiet_dkg_window(self):
         with tempfile.TemporaryDirectory() as tmp:

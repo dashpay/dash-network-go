@@ -25,7 +25,7 @@ func TestRecipeDigestsChangeOnlyOnPurpose(t *testing.T) {
 		"bootstrap (bootstrap/recipe.sh)":              {bootstrap.RecipeDigest(), "ddb0c6f5a2538b14ff8e11889897aef31b40843a96062b938342ae5df2054378"},
 		"node (node/worker.py)":                        {node.RecipeDigest(), "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b"},
 		"observation (node/observer.py)":               {node.ObservationDigest(), "31ed07c52c73aa9242362d9d012f9937fbc9507a835a2324005112e6b41959af"},
-		"upgrade (worker.py, observer.py, upgrade.py)": {node.UpgradeDigest(), "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380"},
+		"upgrade (worker.py, observer.py, upgrade.py)": {node.UpgradeDigest(), "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8"},
 		"mining (worker.py, observer.py, mining.py)":   {node.MiningDigest(), "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b"},
 		"join (worker.py, join.py)":                    {node.JoinRecipeDigest(), "ca2ef154be00e8109b9d7f7838962b9df42ff06ced3ba58813250e3478041c0e"},
 		"managed (managed/worker.py)":                  {managed.RecipeDigest(), "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"},

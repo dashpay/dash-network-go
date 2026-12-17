@@ -41,6 +41,15 @@ The current profiles are:
   never replaces Core twice. A replacement that stopped after Core and before its
   Tor is finished on resume: Tor is converged, the new Core keeps running. Other images are unchanged. A Core release that needs
   new configuration or a hard-fork activation is not handled by this profile.
+  One such release is refused by name: **a devnet begun on a Core before 24.1
+  is not rolled onto 24.1 or later** (`core-upgrade-devnet-rules-changed`, at
+  staging, before any node is touched; each node asks both images for their
+  version with `dashd -version`). Core 24.1 buries `v24` at height 2 on a
+  devnet and signs sporks there as testnet does, so it rejects the blocks from
+  height 2 on (`bad-cbtx-version`) and the sporks that an older Core made:
+  no 24.1 node can sync such a chain afresh, a node moved in place loses the
+  network's sporks, and until `v24` has activated the two versions reject each
+  other's blocks. Deploy a new devnet on the new Core instead.
 
 Image availability is not a compatibility guarantee. The executor requires the
 live protocol to remain the deployment's initial protocol, the live Platform

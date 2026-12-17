@@ -15,6 +15,14 @@ import socket
 import time
 
 
+# Core 24.1 buries v24 at height 2 on a devnet and signs sporks there over the
+# serialized fields, as testnet always did. A devnet that an older Core began
+# has blocks from height 2 on that 24.1 rejects (bad-cbtx-version), so no 24.1
+# node can sync it afresh; a node moved to 24.1 in place drops the network's
+# sporks and rejects those the others relay; and until v24 has activated, the
+# two versions reject each other's blocks. Such a devnet is deployed anew.
+DEVNET_RULES_FROM = (24, 1)
+
 # Failures a retry cannot cure: stop waiting and report them.
 PERMANENT = ["wrong-chain", "running-image-drift", "image-platform-drift"]
 
@@ -92,6 +100,15 @@ class UpgradeWorker(Worker):
             if time.monotonic() >= deadline:
                 raise Failure("core-upgrade-not-ready")
             time.sleep(3)
+
+    def core_version(self, pin):
+        """(major, minor) of the dashd in a pinned image that is already here,
+        asked of the binary itself: a tag can move, and the image's labels name
+        no release."""
+        printed = self.docker("run", "--rm", "--network", "none", "--pull", "never", "--entrypoint", "dashd", pin, "-version")
+        found = re.search(rb"version v(\d+)\.(\d+)\.", printed)
+        self.require(found, "core-version-unknown")
+        return int(found[1]), int(found[2])
 
     def wait_dkg_quiet(self, pin):
         """Restart a validator's Core only in the quiet part of the 24-block DKG
@@ -189,6 +206,9 @@ class UpgradeWorker(Worker):
                 core = self.core_observe(before["core"])
                 self.require(core["containerId"] == expected["coreId"] and core["configSha256"] == expected["coreConfig"]
                              and core["genesis"] == expected["coreGenesis"], "upgrade-core-changed")
+                # Refused on every node at staging, before any Core is replaced.
+                self.require(not self.core_version(before["core"]) < DEVNET_RULES_FROM <= self.core_version(after["core"]),
+                             "core-upgrade-devnet-rules-changed")
             if self.q["action"] == "upgrade-stage":
                 # A node already in progress is reconciled by its apply.
                 return dict(instanceId=self.t["instanceId"], planId=self.c["planId"], action=self.q["action"],
