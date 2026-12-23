@@ -147,8 +147,8 @@ func TestUpgradeEntryPointCannotExecuteLifecycleMutation(t *testing.T) {
 func TestPrecedingRecipesAreAdmittedUnderExactlyTheseRecipes(t *testing.T) {
 	unknown := strings.Repeat("0", 64)
 	if RecipeDigest() != "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b" ||
-		UpgradeDigest() != "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8" ||
-		MiningDigest() != "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b" {
+		UpgradeDigest() != "efb60ad74831613e674843a94f311acc4259d0a727465dada7334f4eade389fb" ||
+		MiningDigest() != "18cfcb7ad527ec67b9e6ac5778fa204cee2d7db961d7d658275f7b1aff2e6430" {
 		t.Fatal("a node recipe changed: review RecipeCompatible, UpgradeRecipeCompatible and MiningRecipeCompatible", RecipeDigest(), UpgradeDigest(), MiningDigest())
 	}
 	for _, digest := range []string{RecipeDigest(), "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4", "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2"} {
@@ -156,16 +156,20 @@ func TestPrecedingRecipesAreAdmittedUnderExactlyTheseRecipes(t *testing.T) {
 			t.Fatal("deployment recipe of an existing network refused", digest)
 		}
 	}
-	if !UpgradeRecipeCompatible(UpgradeDigest()) || !UpgradeRecipeCompatible("9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380") ||
-		!MiningRecipeCompatible(MiningDigest()) || !MiningRecipeCompatible("8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c") {
+	if !UpgradeRecipeCompatible(UpgradeDigest()) || !UpgradeRecipeCompatible("bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8") ||
+		!MiningRecipeCompatible(MiningDigest()) || !MiningRecipeCompatible("ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b") {
 		t.Fatal("operation of the preceding binary refused")
 	}
 	if RecipeCompatible(unknown) || UpgradeRecipeCompatible(unknown) || MiningRecipeCompatible(unknown) ||
 		UpgradeRecipeCompatible("2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5") {
 		t.Fatal("unknown recipe admitted")
 	}
+	// The recipes before the preceding ones are no longer admitted.
+	if UpgradeRecipeCompatible("9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380") || MiningRecipeCompatible("8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c") {
+		t.Fatal("a recipe before the preceding one admitted")
+	}
 	q := Request{Target: Target{Name: "wallet-1", Role: "wallet"}, Context: Context{MiningNodeName: "wallet-1"},
-		MiningControl: &MiningControl{OperationID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64), RecipeSHA256: "8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c"}}
+		MiningControl: &MiningControl{OperationID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64), RecipeSHA256: "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b"}}
 	if err := q.validateMining(); err != nil {
 		t.Fatal("mining control of the preceding binary refused", err)
 	}

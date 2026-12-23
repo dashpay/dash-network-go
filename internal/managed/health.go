@@ -119,13 +119,17 @@ func SameIdentity(old, new Observation, t Target) bool {
 }
 
 // An operation does not set the Platform protocol version; the network does,
-// at an epoch boundary. A host reports the version its Tenderdash started
-// with (node_info is fixed at start), so an activation shows on each validator
-// only when its Tenderdash next restarts: usually when the operation replaces
-// it, while the validators around it still report the version before. An
-// operation therefore accepts, for each validator by itself, the one version
-// after the one it was planned on; never a lower one, a second step, or a
-// step back between two samples. A doctor run without a plan stays exact.
+// at an epoch boundary. A host reports the version of its latest block header
+// where Tenderdash reports that (2.1 and later: worker.py, platform_protocol),
+// so an activation shows on every validator at the block that carries it,
+// whatever the operation is doing. An older Tenderdash reports only the
+// version it started with (node_info is fixed at start), and there an
+// activation shows on each validator when its Tenderdash next restarts:
+// usually when the operation replaces it, while the validators around it
+// still report the version before. Either way an operation accepts, for each
+// validator by itself, the one version after the one it was planned on; never
+// a lower one, a second step, or a step back between two samples. A doctor
+// run without a plan stays exact.
 func samePlannedIdentity(base, first, current Observation, t Target, p *Plan) bool {
 	if p == nil {
 		return SameIdentity(base, current, t)

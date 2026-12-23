@@ -167,7 +167,7 @@ class Tests(unittest.TestCase):
                 return io.BytesIO(self.raw)
 
         w = Observer(request())
-        w.tenderdash = lambda method: dict(node_info=dict(protocol_version=dict(app="14")))
+        w.tenderdash = lambda method: dict(node_info=dict(protocol_version=dict(app="14")), sync_info={})
         value = dict(quorum_type=107, total="2", validators=[
             dict(pro_tx_hash="A" * 64, voting_power="100"),
             dict(pro_tx_hash="B" * 64, voting_power="100")])
@@ -187,6 +187,37 @@ class Tests(unittest.TestCase):
                 w.opener = Response(invalid)
                 with self.assertRaises(worker.Failure):
                     w.platform_status()
+
+    def test_observer_reports_the_protocol_in_force_not_the_one_drive_wants(self):
+        # Tenderdash 3.0 puts the application's own answer into node_info:
+        # Drive names the newest version it knows there. The version in force
+        # is the latest block header's, reported since Tenderdash 2.1.
+        class Response:
+            def open(self, url, timeout):
+                return io.BytesIO(json.dumps(dict(quorum_type=107, total="1", validators=[
+                    dict(pro_tx_hash="A" * 64, voting_power="100")])).encode())
+
+        protocol = observer_scope["platform_protocol"]
+        node_info = dict(protocol_version=dict(p2p="12", block="14", app="16"))
+        for sync_info, expected in [
+            (dict(latest_block_height="900", latest_app_version="12"), 12),  # 2.1 and later
+            (dict(latest_block_height="900", latest_app_version=12), 12),
+            (dict(latest_block_height="0", latest_app_version="0"), 16),  # before block one
+            (dict(latest_block_height="900"), 16),  # 2.0 and earlier have no such field
+            (dict(latest_block_height="900", latest_app_version=None), 16),
+        ]:
+            status = dict(node_info=node_info, sync_info=sync_info, validator_info={})
+            self.assertEqual(protocol(status), expected, sync_info)
+            w = Observer(request())
+            w.tenderdash = lambda method, status=status: status
+            w.opener = Response()
+            with patch.object(worker.Worker, "platform_status", return_value={}):
+                self.assertEqual(w.platform_status()["protocol"], expected, sync_info)
+        for broken in [dict(latest_app_version="twelve"), dict(latest_app_version={})]:
+            with self.assertRaises((ValueError, TypeError)):
+                protocol(dict(node_info=node_info, sync_info=broken))
+        with self.assertRaises(KeyError):
+            protocol(dict(node_info={}, sync_info={}))
 
     def test_activation_uses_core23_update_rpc_and_verifies_readback(self):
         class Sporks(worker.Worker):

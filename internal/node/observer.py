@@ -24,6 +24,21 @@ def platform_quorum_type(value):
     return False
 
 
+def platform_protocol(status):
+    """The Platform protocol version in force, from a Tenderdash status.
+
+    Tenderdash 2.1 and later report the version of the latest block header as
+    sync_info.latest_app_version ("0" before the first block). node_info's
+    number is fixed when Tenderdash starts, and from Tenderdash 3.0 it is what
+    the application answered at that start: for Drive the newest version the
+    binary knows, not the one the chain runs. It stays the answer of an older
+    Tenderdash, and of any before block one.
+    """
+    latest = status["sync_info"].get("latest_app_version")
+    latest = 0 if latest is None else int(latest)
+    return latest if latest > 0 else int(status["node_info"]["protocol_version"]["app"])
+
+
 class ReadOnlyWorker(Worker):
     def core_status(self):
         result = super().core_status()
@@ -33,7 +48,7 @@ class ReadOnlyWorker(Worker):
     def platform_status(self):
         result = super().platform_status()
         status = self.tenderdash("status")
-        result["protocol"] = int(status["node_info"]["protocol_version"]["app"])
+        result["protocol"] = platform_protocol(status)
         with self.opener.open("http://127.0.0.1:" + str(self.ports["platformRPC"])
                               + "/validators", timeout=15) as response:
             raw = response.read(1024 * 1024 + 1)
