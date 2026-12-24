@@ -628,7 +628,7 @@ func TestCoreUpgradeRefusesFleetsWithLargerQuorumTypes(t *testing.T) {
 func TestPrecedingUpgradeRecipeCompatibility(t *testing.T) {
 	f := upgradeSetup(t)
 	u := f.change(t, "platform", "b")
-	u.RecipeSHA256 = "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380"
+	u.RecipeSHA256 = "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8"
 	u.ID = ""
 	u.ID = hash(u)
 	if err := u.Validate(); err != nil {
@@ -640,7 +640,7 @@ func TestPrecedingUpgradeRecipeCompatibility(t *testing.T) {
 		t.Fatal("altered plan hash accepted")
 	}
 	// The recipe before the preceding one, and any other, are not admitted.
-	for _, digest := range []string{"5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794", "2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5", strings.Repeat("0", 64)} {
+	for _, digest := range []string{"9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380", "5c7633f35e7513437901246e8a852ed150c254340026496af9f10f654dc69794", "2244f28e6ae19aec2c88afec6decf657db6bf0fd66adafc7edd12b46f6a46dc5", strings.Repeat("0", 64)} {
 		u.RecipeSHA256 = digest
 		u.ID = ""
 		u.ID = hash(u)
@@ -649,14 +649,14 @@ func TestPrecedingUpgradeRecipeCompatibility(t *testing.T) {
 		}
 	}
 	core := f.change(t, "core", "b")
-	core.RecipeSHA256 = "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380"
+	core.RecipeSHA256 = "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8"
 	if err := core.WithRollout(rollout.Options{Concurrency: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if core.Rollout.MiningRecipe != node.MiningDigest() {
 		t.Fatal("a new rollout binds this binary's mining control")
 	}
-	core.Rollout.MiningRecipe = "8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c"
+	core.Rollout.MiningRecipe = "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b"
 	core.ID = ""
 	core.ID = hash(core)
 	if err := core.Validate(); err != nil {

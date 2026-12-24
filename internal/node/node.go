@@ -40,21 +40,30 @@ var observer string
 
 func RecipeDigest() string { s := sha256.Sum256([]byte(recipe)); return hex.EncodeToString(s[:]) }
 
-// RecipeCompatible admits the two deployment recipes before this one, for the
-// networks they deployed. A deployment plan is made once: its ID is what the
-// journal and every host hold, so a network stays operable only while its plan
-// stays valid. The worker a host runs is always this binary's.
+// RecipeCompatible admits the three deployment recipes before this one, for
+// the networks they deployed. A deployment plan is made once: its ID is what
+// the journal and every host hold, so a network stays operable only while its
+// plan stays valid. The worker a host runs is always this binary's.
 //
-// dc1a2db7… is the preceding recipe. This one renders a node exactly as it
-// did (same config, genesis, Compose selection and service fingerprints), so
-// no service of a healthy node is recreated. It differs in how the result
-// reaches the disk and in what it tolerates: the Platform identity is
-// recorded when the home holds it instead of at the render before; files are
-// overwritten and then cut, or replaced whole where nothing mounts them; a
-// Core RPC reply without JSON is an RPC failure; names that become paths are
-// checked. ec93dc9f… is the recipe before that, which a live network still
-// pins: it lacks only the existing-chain genesis preservation that both later
-// recipes have.
+// 5a1cbdb8… is the preceding recipe. With every dashmate release before
+// Platform 5.2.0-dev.1 this one renders a node exactly as it did (same config,
+// genesis, Compose selection and service fingerprints), so no service of a
+// healthy node is recreated. It differs in two things that release brought.
+// A service's fingerprint leaves out when Compose may pull (`pull_policy`,
+// which 5.2.0-dev.1 sets on every service and no earlier release sets): this
+// tool starts every service with --pull never, so a release that only adds it
+// changes no service, Core least of all. And a started chain's genesis may
+// gain `app_state` when that is exactly the first protocol version its
+// `app_version` already named (Worker.app_state_added): dashmate writes it
+// there from 5.2.0-dev.1 on, because Tenderdash 3 no longer hands Drive the
+// `app_version`. Every other change to a started genesis is refused as before.
+//
+// dc1a2db7… is the recipe before that: it renders alike and differs in how
+// the result reaches the disk and in what it tolerates (the Platform identity
+// recorded when the home holds it, files overwritten and then cut, a Core RPC
+// reply without JSON, names that become paths). ec93dc9f… is the one before,
+// which a live network still pins: it lacks only the existing-chain genesis
+// preservation that the later recipes have.
 //
 // The claim is about this exact recipe: like UpgradeRecipeCompatible, the
 // admission ends by itself with the next change to it.
@@ -62,8 +71,9 @@ func RecipeCompatible(digest string) bool {
 	if digest == RecipeDigest() {
 		return true
 	}
-	return RecipeDigest() == "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b" &&
-		(digest == "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4" ||
+	return RecipeDigest() == "79f69fec33bfe3908997cd6352caddc10e28475f8522e9115e511a88c9d76a01" &&
+		(digest == "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b" ||
+			digest == "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4" ||
 			digest == "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2")
 }
 

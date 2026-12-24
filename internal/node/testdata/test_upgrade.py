@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import json
@@ -218,6 +219,151 @@ class PlatformUpgradeTests(unittest.TestCase):
             self.assertEqual(u.ids(), ids)
             self.assertEqual((u.home / u.config_name / 'core/dash.conf').read_text(), conf)
             self.assertIsNone(u.read('upgrade.json'))
+
+    def test_a_release_that_only_says_when_compose_may_pull_changes_no_service(self):
+        # Platform 5.2.0-dev.1: `pull_policy: never` on every service of dashmate's compose files.
+        for role in ['validator', 'wallet']:
+            with tempfile.TemporaryDirectory() as tmp:
+                u = deployed(tmp, role)
+                labels = {k: v['Config']['Labels'][worker.FINGERPRINT] for k, v in u.containers.items() if worker.FINGERPRINT in v['Config']['Labels']}
+                change(u, helper=pin('helper-2'))
+                if role == 'wallet':
+                    u.q['upgrade']['from'] = {k: u.q['upgrade']['from'][k] for k in ['core', 'helper']}
+                    u.q['upgrade']['to'] = {k: u.q['upgrade']['to'][k] for k in ['core', 'helper']}
+                u.pull_policy = 'never'
+                ids = u.ids()
+                u.q['action'] = 'upgrade-stage'
+                result = u.execute()
+                self.assertEqual(result['render']['deferred'], [], 'Core is not reported as changed')
+                if role == 'validator':
+                    self.assertEqual(result['render']['changes'], [])
+                    u.q['action'] = 'upgrade-apply'
+                    u.execute()
+                    self.assertEqual(u.read('upgrade.json')['phase'], 'applied')
+                    self.assertEqual({k: v['Config']['Labels'][worker.FINGERPRINT] for k, v in u.containers.items()
+                                      if worker.FINGERPRINT in v['Config']['Labels']}, labels)
+                self.assertEqual(u.ids(), ids)
+        # What Core runs with is still held: such a release changing dash.conf too is reported.
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            change(u, helper=pin('helper-2'))
+            u.pull_policy, u.core_template = 'never', 'newoption=1\n'
+            u.q['action'] = 'upgrade-stage'
+            self.assertEqual(u.execute()['render']['deferred'], ['core', 'core_tor'])
+            u.q['action'] = 'upgrade-apply'
+            with self.assertRaisesRegex(worker.Failure, 'upgrade-core-configuration-changed'):
+                u.execute()
+
+    def test_a_genesis_that_gains_its_first_protocol_version_is_the_same_genesis(self):
+        # Platform 5.2.0-dev.1: dashmate adds app_state to a devnet genesis that has none.
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            path = u.home / u.config_name / 'platform/drive/tenderdash/genesis.json'
+            before, recorded = json.loads(path.read_text()), u.read('platform/identity.json')
+            self.assertNotIn('app_state', before)
+            change(u, helper=pin('helper-2'), drive=pin('drive-2'))
+            u.app_state = True
+            ids = u.ids()
+            u.q['action'] = 'upgrade-stage'
+            self.assertEqual(u.execute()['render']['deferred'], [])
+            self.assertEqual(u.read('platform/identity.json'), recorded, 'staging records nothing')
+            self.assertEqual(json.loads(path.read_text()), before)
+            u.q['action'] = 'upgrade-apply'
+            u.execute()
+            after = json.loads(path.read_text())
+            version = before['consensus_params']['version']['app_version']
+            self.assertEqual(base64.b64decode(after.pop('app_state')), b'{"version":1,"initial_protocol_version":%s}' % version.encode())
+            self.assertEqual(after, before, 'nothing else moved')
+            self.assertEqual(u.service_container('core')['Id'], ids[u.container_name('core')])
+            now = u.read('platform/identity.json')
+            self.assertNotEqual(now, recorded)
+            self.assertEqual(now, u.platform_identity(u.home, json.loads((u.home / 'config.json').read_text())))
+            self.assertEqual(now['node_key.json'], recorded['node_key.json'])
+            # From here on the chain is held to the file with the field: a replay and a later start keep it.
+            ids = u.ids()
+            u.execute()
+            worker.Worker.platform_start(u)
+            self.assertEqual(u.ids(), ids)
+            self.assertEqual(u.read('platform/identity.json'), now)
+            other = json.loads(path.read_text())
+            other['app_state'] = base64.b64encode(b'{"version":1,"initial_protocol_version":1}').decode()
+            path.write_text(json.dumps(other, indent=2) + '\n')
+            with self.assertRaisesRegex(worker.Failure, 'immutable-platform-config-changed'):
+                worker.Worker.platform_start(u)
+
+    def test_an_install_cut_off_before_the_new_genesis_was_recorded_is_resumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            u = deployed(tmp)
+            recorded = u.read('platform/identity.json')
+            change(u, helper=pin('helper-2'), drive=pin('drive-2'))
+            u.app_state = True
+            real = u.atomic
+
+            def cut(relative, value, private=True):
+                if relative == 'platform/identity.json':
+                    raise OSError('killed')
+                return real(relative, value, private)
+
+            with mock.patch.object(u, 'atomic', side_effect=cut), self.assertRaises(OSError):
+                u.execute()
+            path = u.home / u.config_name / 'platform/drive/tenderdash/genesis.json'
+            self.assertIn('app_state', json.loads(path.read_text()), 'the home holds the new file')
+            self.assertEqual(u.read('platform/identity.json'), recorded, 'and the record is the old one')
+            u.execute()
+            self.assertEqual(u.read('upgrade.json')['phase'], 'applied')
+            self.assertEqual(u.read('platform/identity.json'), u.platform_identity(u.home, json.loads((u.home / 'config.json').read_text())))
+
+    def test_any_other_change_to_a_started_genesis_is_still_refused(self):
+        def tamper(u, edit):
+            real = u.fake_render
+
+            def render(stage, d):
+                real(stage, d)
+                path = stage / u.config_name / 'platform/drive/tenderdash/genesis.json'
+                text = edit(path.read_text())
+                path.write_text(text)
+            u.fake_render = render
+
+        def field(text):
+            genesis = json.loads(text)
+            genesis['initial_core_chain_locked_height'] += 1
+            return json.dumps(genesis, indent=2) + '\n'
+
+        def unknown(text):
+            genesis = json.loads(text)
+            genesis['app_state'] = base64.b64encode(b'{"version":1,"initial_protocol_version":14,"extra":0}').decode()
+            return json.dumps(genesis, indent=2) + '\n'
+
+        def key(text):
+            genesis = json.loads(text)
+            return json.dumps(dict(genesis, app_hash=''), indent=2) + '\n'
+
+        cases = {
+            'another version than the chain began with': lambda u: setattr(u, 'app_state', 99),
+            'a field of the genesis moved as well': lambda u: (setattr(u, 'app_state', True), tamper(u, field)),
+            'an app_state that is not the one dashmate writes': lambda u: tamper(u, unknown),
+            'a new field that is not app_state': lambda u: tamper(u, key),
+            'the node key replaced as well': lambda u: (setattr(u, 'app_state', True), u.q.update(nodeKeyChanged=True)),
+        }
+        for name, apply in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                u = deployed(tmp)
+                path = u.home / u.config_name / 'platform/drive/tenderdash'
+                genesis, recorded, ids = (path / 'genesis.json').read_bytes(), u.read('platform/identity.json'), u.ids()
+                change(u, helper=pin('helper-2'), drive=pin('drive-2'))
+                apply(u)
+                if u.q.get('nodeKeyChanged'):
+                    secret = u.read('secrets.json')
+                    secret['nodePrivateKey'] = base64.b64encode(bytes(range(1, 65))).decode()
+                    u.atomic('secrets.json', secret)
+                for action in ['upgrade-stage', 'upgrade-apply']:
+                    u.q['action'] = action
+                    with self.assertRaisesRegex(worker.Failure, 'immutable-platform-config-changed'):
+                        u.execute()
+                self.assertEqual((path / 'genesis.json').read_bytes(), genesis)
+                self.assertEqual(u.read('platform/identity.json'), recorded)
+                self.assertEqual(u.ids(), ids)
+                self.assertIsNone(u.read('upgrade.json'))
 
     def test_other_nodes_stage_the_helper_only(self):
         with tempfile.TemporaryDirectory() as tmp:

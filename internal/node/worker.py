@@ -887,6 +887,11 @@ class Worker:
         for name in selection:
             value = copy.deepcopy(services[name])
             (value.get("labels") or {}).pop(FINGERPRINT, None)
+            # When Compose may pull is no part of what a service runs, and
+            # Compose leaves it out of its own configuration hash. This tool
+            # starts every service with --pull never, whatever the release's
+            # compose files say (Platform 5.2.0-dev.1 says never on each).
+            value.pop("pull_policy", None)
             files = {str(m): self.content(base / m, config) for m in self.mounts(value)}
             entry = [value, files]
             if name == "core_tor":
@@ -988,7 +993,40 @@ class Worker:
         identity = self.platform_identity(r.stage, r.config)
         self.require(all(identity.values()), "missing-platform-identity")
         previous = self.read("platform/identity.json")
-        self.require(previous is None or previous == identity, "immutable-platform-config-changed")
+        self.require(
+            previous is None or previous == identity or self.app_state_added(r.stage, previous, identity),
+            "immutable-platform-config-changed",
+        )
+
+    def app_state_added(self, base, previous, identity):
+        """The one change to a started chain's genesis that is the same genesis.
+
+        Tenderdash 3 no longer hands Drive the genesis `app_version`, so from
+        Platform 5.2.0-dev.1 on dashmate writes a devnet's first protocol
+        version into a genesis that has no `app_state` yet, taking it from that
+        `app_version`. Drive reads it only at InitChain: a node that replays
+        the chain from its first block starts at the version the chain started
+        at. This holds exactly when the genesis in base is the recorded one
+        with that field added and nothing else, and the node key is the
+        recorded one. Any other difference is still a changed genesis."""
+        try:
+            text = (base / self.config_name / "platform/drive/tenderdash/genesis.json").read_text()
+            genesis = json.loads(text)
+            state = base64.b64decode(genesis.pop("app_state"), validate=True)
+            version = genesis["consensus_params"]["version"]["app_version"]
+            expected = b'{"version":1,"initial_protocol_version":%d}' % int(version)
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        # dashmate writes the genesis as JSON.stringify(genesis, null, 2) and
+        # the template's line end; the new field comes last.
+        before = (json.dumps(genesis, indent=2, ensure_ascii=False) + text[len(text.rstrip()):]).encode()
+        return (
+            isinstance(version, str)
+            and re.fullmatch(r"[1-9][0-9]*", version) is not None
+            and state == expected
+            and hashlib.sha256(before).hexdigest() == previous.get("genesis.json")
+            and identity.get("node_key.json") == previous.get("node_key.json")
+        )
 
     def install(self, r, services):
         """Installs the staged render for the given services: dashmate's own
@@ -1027,7 +1065,14 @@ class Worker:
         if Path(self.config_name) / "platform" in trees and self.inputs()[1]:
             # The home now holds the chain's genesis and this node's key: from
             # here on every render reads them from it and is held to them.
-            self.immutable("platform/identity.json", self.platform_identity(self.home, r.config))
+            identity = self.platform_identity(self.home, r.config)
+            previous = self.read("platform/identity.json")
+            if previous is not None and previous != identity and self.app_state_added(self.home, previous, identity):
+                # The same genesis with its first protocol version written
+                # out: from here on the chain is held to this file.
+                self.atomic("platform/identity.json", identity)
+            else:
+                self.immutable("platform/identity.json", identity)
 
     def discard(self, r):
         """The stage is kept for the next render to reuse."""
