@@ -472,10 +472,10 @@ func TestCoreUpgradePermitsOnlyTenderdashSelfRestart(t *testing.T) {
 	}
 }
 func TestPreviousRecipePlanStaysResumable(t *testing.T) {
-	previous := "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d"
-	current := RecipeDigest() == "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"
-	// The recipe before the preceding one is no longer admitted.
-	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted("dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308") || recipeAccepted(strings.Repeat("0", 64)) {
+	previous := "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"
+	current := RecipeDigest() == "6fa54cfb0f4e9c433d410ec4904dd839854310d362113a5dbdc62dbcb7dfc0b8"
+	// The recipes before the preceding one are no longer admitted.
+	if !recipeAccepted(RecipeDigest()) || recipeAccepted(previous) != current || recipeAccepted("9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d") || recipeAccepted("dd1ba27b4d6cd1492f631eb01d1bccb7896511d18fedc381c84543d92af91308") || recipeAccepted(strings.Repeat("0", 64)) {
 		t.Fatal("recipe acceptance is not limited to this recipe and its pinned predecessor")
 	}
 	// A plan the preceding executor made is run, and resumed, by this one.

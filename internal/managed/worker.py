@@ -108,6 +108,18 @@ def protobuf(raw):
     return fields
 
 
+def platform_protocol(status):
+    # The version in force is the latest block header's, which Tenderdash 2.1
+    # and later report as sync_info.latest_app_version ("0" before block one).
+    # node_info's number is fixed when Tenderdash starts, and from Tenderdash
+    # 3.0 it is what Drive answered at that start: the newest version that
+    # binary knows, not the one the chain runs. It stays the answer of an
+    # older Tenderdash.
+    latest = status['sync_info'].get('latest_app_version')
+    latest = 0 if latest is None else int(latest)
+    return latest if latest > 0 else int(status['node_info']['protocol_version']['app'])
+
+
 class Worker:
     def __init__(self, q, engine=None, root=None):
         self.q, self.f, self.t = q, q['fleet'], q['target']
@@ -366,7 +378,7 @@ class Worker:
                 dapi=self.dapi(selected)
                 require(dapi['chain']==status['node_info']['network'] and dapi['protx']==chain.get('proTxHash',''),'dapi-identity')
                 chain.update(platformChainId=dapi['chain'],platformHeight=int(status['sync_info']['latest_block_height']),
-                    platformHash=block,platformProtocol=int(status['node_info']['protocol_version']['app']),platformNodeId=dapi['node'],
+                    platformHash=block,platformProtocol=platform_protocol(status),platformNodeId=dapi['node'],
                     catchingUp=status['sync_info']['catching_up'],votingPower=powers,dapiHeight=dapi['height'],dapiHealthy=True)
             except Exception:problems.append('platform-health-unavailable')
         return chain,problems

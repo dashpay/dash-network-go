@@ -15,7 +15,7 @@ import (
 )
 
 // The recipe this one admits plans of (recipeAccepted).
-const precedingRecipe = "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d"
+const precedingRecipe = "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"
 
 func retireCalls(b *backend) (calls []Request, firstRetire, lastApply int) {
 	b.mu.Lock()
@@ -180,7 +180,7 @@ type backendFunc func(context.Context, Request) (Observation, error)
 func (f backendFunc) Call(ctx context.Context, q Request) (Observation, error) { return f(ctx, q) }
 
 // Nothing is retired behind a deployment (it replaces no image) or behind a
-// plan reviewed under the preceding recipe (it was reviewed as removing nothing).
+// plan made under the preceding recipe (the next upgrade removes what it left).
 func TestRetireOnlyBehindAnUpgradeOfThisRecipe(t *testing.T) {
 	s, r, _, b := setup(t)
 	enroll(t, s, r)

@@ -24,19 +24,21 @@ func UpgradeDigest() string {
 // UpgradeRecipeCompatible permits a plan of the preceding binary, so an
 // upgrade it began or only reviewed is carried on by this one without
 // rebinding the plan or relaxing its content hash. Both recipes journal the
-// same steps in the same upgrade.json, and render, fingerprint and replace a
-// node alike. This one differs in one refusal: a Core rollout that has not
-// begun on a node is refused there when it would take a devnet from a Core
-// before 24.1 onto 24.1 or later (upgrade.py, DEVNET_RULES_FROM). A plan of
-// the preceding binary for such a rollout is refused at staging, as intended;
-// every other plan runs as it would have. Both recipes are pinned, so the
-// admission ends by itself with the next change to either.
+// same steps in the same upgrade.json, and render, fingerprint, replace and
+// refuse a node alike. This one differs in one read (observer.py,
+// platform_protocol): the Platform protocol version a validator reports is the
+// latest block header's where Tenderdash reports that (2.1 and later), and no
+// longer the number Tenderdash took at its start, which from Tenderdash 3.0 is
+// what Drive wants to run. A plan of the preceding binary is checked against
+// the version in force, as it was meant to be; on a Tenderdash before 2.1
+// both recipes read the same field. Both recipes are pinned, so the admission
+// ends by itself with the next change to either.
 func UpgradeRecipeCompatible(digest string) bool {
 	if digest == UpgradeDigest() {
 		return true
 	}
-	return digest == "9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380" &&
-		UpgradeDigest() == "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8"
+	return digest == "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8" &&
+		UpgradeDigest() == "efb60ad74831613e674843a94f311acc4259d0a727465dada7334f4eade389fb"
 }
 
 type ImageChange struct {

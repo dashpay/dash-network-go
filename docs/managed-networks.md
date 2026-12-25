@@ -199,11 +199,16 @@ when Core is outside scope. Core upgrades preserve configuration/genesis and
 require readiness after the expected process replacement. Unplanned protocol changes
 stop verification; migrated data is never blindly downgraded.
 
-The network, not an operation, activates a Platform protocol version, and a
-host reports the version its Tenderdash started with. After an activation the
-new version therefore shows on each validator when its Tenderdash next
-restarts, usually as the operation replaces it. An ordinary operation accepts
-exactly that on each validator: the one version after the one in its plan. A
+The network, not an operation, activates a Platform protocol version. A host
+reports the version in force: the latest block header's, which Tenderdash 2.1
+and later give as `sync_info.latest_app_version`, so an activation shows on
+every validator at once. An older Tenderdash gives only the version it started
+with (`node_info.protocol_version.app`), and there the new version shows on
+each validator when its Tenderdash next restarts, usually as the operation
+replaces it. From Tenderdash 3.0 that second number is what Drive wants to
+run, not what the chain runs, and it is read only before the first block. An
+ordinary operation accepts the same on each validator either way: the one
+version after the one in its plan. A
 lower version, a second step, or a step back between two samples is still a
 changed identity and stops verification. An operation that an activation
 stopped under an earlier build resumes with its own plan. `managed-doctor`,

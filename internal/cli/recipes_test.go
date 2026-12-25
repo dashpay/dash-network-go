@@ -24,11 +24,11 @@ func TestRecipeDigestsChangeOnlyOnPurpose(t *testing.T) {
 	for name, pair := range map[string][2]string{
 		"bootstrap (bootstrap/recipe.sh)":              {bootstrap.RecipeDigest(), "ddb0c6f5a2538b14ff8e11889897aef31b40843a96062b938342ae5df2054378"},
 		"node (node/worker.py)":                        {node.RecipeDigest(), "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b"},
-		"observation (node/observer.py)":               {node.ObservationDigest(), "31ed07c52c73aa9242362d9d012f9937fbc9507a835a2324005112e6b41959af"},
-		"upgrade (worker.py, observer.py, upgrade.py)": {node.UpgradeDigest(), "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8"},
-		"mining (worker.py, observer.py, mining.py)":   {node.MiningDigest(), "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b"},
+		"observation (node/observer.py)":               {node.ObservationDigest(), "717e44082fc108e9b1fc149ff1c7487c684852ef3616132070c6c6e3e65c6f9a"},
+		"upgrade (worker.py, observer.py, upgrade.py)": {node.UpgradeDigest(), "efb60ad74831613e674843a94f311acc4259d0a727465dada7334f4eade389fb"},
+		"mining (worker.py, observer.py, mining.py)":   {node.MiningDigest(), "18cfcb7ad527ec67b9e6ac5778fa204cee2d7db961d7d658275f7b1aff2e6430"},
 		"join (worker.py, join.py)":                    {node.JoinRecipeDigest(), "ca2ef154be00e8109b9d7f7838962b9df42ff06ced3ba58813250e3478041c0e"},
-		"managed (managed/worker.py)":                  {managed.RecipeDigest(), "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7"},
+		"managed (managed/worker.py)":                  {managed.RecipeDigest(), "6fa54cfb0f4e9c433d410ec4904dd839854310d362113a5dbdc62dbcb7dfc0b8"},
 		"seed TLS (seedtls/worker.py, renew.py)":       {seedtls.RecipeDigest(), "d7c68b0e8996ea480fa6f5b6dc2fe87a901f05ad24794778eb7de233fe2b68a9"},
 	} {
 		if pair[0] != pair[1] {
