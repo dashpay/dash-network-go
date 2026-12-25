@@ -72,6 +72,23 @@ func TestRecipesPrintsTheDigestsPlansBind(t *testing.T) {
 	if got["node"] != node.RecipeDigest() || got["upgrade"] != node.UpgradeDigest() || got["bootstrap"] != bootstrap.RecipeDigest() || len(got["join"]) != 64 || len(got["managed"]) != 64 {
 		t.Fatal("unexpected recipe digests", got)
 	}
+	// What the build prints as accepted is what its plans accept, and the
+	// console moves a devnet only to a build that lists the devnet's recipe.
+	for field, accepted := range map[string]func(string) bool{"nodeAccepts": node.RecipeCompatible, "upgradeAccepts": node.UpgradeRecipeCompatible} {
+		if got[field] == "" {
+			t.Fatal("no accepted recipes in", field)
+		}
+		for _, digest := range strings.Split(got[field], ",") {
+			if len(digest) != 64 || !accepted(digest) {
+				t.Fatal(field, "lists a recipe the build refuses:", digest)
+			}
+		}
+	}
+	for _, digest := range []string{"79f69fec33bfe3908997cd6352caddc10e28475f8522e9115e511a88c9d76a01", "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b"} {
+		if !strings.Contains(got["nodeAccepts"], digest) {
+			t.Fatal("a recipe live devnets were made with is not listed", digest)
+		}
+	}
 }
 
 func TestPrivateAddressesRefusedBeforeReadingPlans(t *testing.T) {

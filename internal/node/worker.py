@@ -882,7 +882,9 @@ class Worker:
                 out.append(source.relative_to(self.home))
         return out
 
-    def fingerprints(self, base, services, selection, config):
+    def fingerprints(self, base, services, selection, config, pull_policy=False):
+        """What each service runs with. With pull_policy, as recipes before
+        79f69fec recorded it (see holds)."""
         out = {}
         for name in selection:
             value = copy.deepcopy(services[name])
@@ -891,7 +893,8 @@ class Worker:
             # Compose leaves it out of its own configuration hash. This tool
             # starts every service with --pull never, whatever the release's
             # compose files say (Platform 5.2.0-dev.1 says never on each).
-            value.pop("pull_policy", None)
+            if not pull_policy:
+                value.pop("pull_policy", None)
             files = {str(m): self.content(base / m, config) for m in self.mounts(value)}
             entry = [value, files]
             if name == "core_tor":
@@ -899,6 +902,18 @@ class Worker:
                 entry.append(out.get("core"))
             out[name] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
         return out
+
+    def holds(self, r, name):
+        """Whether a service's container was made from what r renders for it.
+
+        A devnet created on Platform 5.2 by recipe 5a1cbdb8 carries
+        fingerprints that count when Compose may pull. The same definition
+        recorded that way is the same configuration: Core, which is never
+        recreated for a fingerprint alone, keeps such a label for good."""
+        label = self.label(self.inspect_container(name) or {"Config": {}})
+        return label == r.fingerprints[name] or (
+            label != "" and label == self.fingerprints(r.stage, r.services, r.selection, r.config, pull_policy=True)[name]
+        )
 
     def rendered(self, directory):
         """The release and source a render records, and its config."""
@@ -1596,8 +1611,7 @@ class Worker:
         r = self.render()
         try:
             # Core was finalized with exactly this configuration: never restart it here.
-            core = self.inspect_container("core")
-            self.require(core and self.label(core) == r.fingerprints["core"], "core-config-changed")
+            self.require(self.holds(r, "core"), "core-config-changed")
             services = [s for s in r.selection if s in PLATFORM_SERVICES]
             self.install(r, services)
             self.certificates()

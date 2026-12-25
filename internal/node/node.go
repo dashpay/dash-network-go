@@ -40,15 +40,23 @@ var observer string
 
 func RecipeDigest() string { s := sha256.Sum256([]byte(recipe)); return hex.EncodeToString(s[:]) }
 
-// RecipeCompatible admits the three deployment recipes before this one, for
+// RecipeCompatible admits the four deployment recipes before this one, for
 // the networks they deployed. A deployment plan is made once: its ID is what
 // the journal and every host hold, so a network stays operable only while its
 // plan stays valid. The worker a host runs is always this binary's.
 //
-// 5a1cbdb8… is the preceding recipe. With every dashmate release before
-// Platform 5.2.0-dev.1 this one renders a node exactly as it did (same config,
-// genesis, Compose selection and service fingerprints), so no service of a
-// healthy node is recreated. It differs in two things that release brought.
+// 79f69fec… is the preceding recipe. This one renders and fingerprints a node
+// exactly as it did. It differs in what it takes as unchanged: Core of a
+// devnet that 5a1cbdb8… created on Platform 5.2 carries a fingerprint that
+// counts `pull_policy`, and that is now read as the same configuration
+// (Worker.holds). Without it such a devnet could be moved to this binary and
+// would then be refused every Platform rollout. Its Platform services are
+// recreated once, at the first rollout, and carry the new form from then on.
+//
+// 5a1cbdb8… is the recipe before that. With every dashmate release before
+// Platform 5.2.0-dev.1 the later ones render a node exactly as it did (same
+// config, genesis, Compose selection and service fingerprints), so no service
+// of a healthy node is recreated. They differ in two things that release brought.
 // A service's fingerprint leaves out when Compose may pull (`pull_policy`,
 // which 5.2.0-dev.1 sets on every service and no earlier release sets): this
 // tool starts every service with --pull never, so a release that only adds it
@@ -68,13 +76,21 @@ func RecipeDigest() string { s := sha256.Sum256([]byte(recipe)); return hex.Enco
 // The claim is about this exact recipe: like UpgradeRecipeCompatible, the
 // admission ends by itself with the next change to it.
 func RecipeCompatible(digest string) bool {
-	if digest == RecipeDigest() {
-		return true
+	return digest == RecipeDigest() || slices.Contains(AcceptedRecipes(), digest)
+}
+
+// AcceptedRecipes lists the earlier deployment recipes RecipeCompatible admits.
+// `dashnet recipes` prints them.
+func AcceptedRecipes() []string {
+	if RecipeDigest() != "771c32b4e777ef525d0e6effbdc5aa1ce648f1e8cc2b027f8d378f9b6e749f79" {
+		return nil
 	}
-	return RecipeDigest() == "79f69fec33bfe3908997cd6352caddc10e28475f8522e9115e511a88c9d76a01" &&
-		(digest == "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b" ||
-			digest == "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4" ||
-			digest == "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2")
+	return []string{
+		"79f69fec33bfe3908997cd6352caddc10e28475f8522e9115e511a88c9d76a01",
+		"5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b",
+		"dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4",
+		"ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2",
+	}
 }
 
 func ObservationDigest() string {
