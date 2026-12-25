@@ -147,8 +147,8 @@ func TestUpgradeEntryPointCannotExecuteLifecycleMutation(t *testing.T) {
 func TestPrecedingRecipesAreAdmittedUnderExactlyTheseRecipes(t *testing.T) {
 	unknown := strings.Repeat("0", 64)
 	if RecipeDigest() != "79f69fec33bfe3908997cd6352caddc10e28475f8522e9115e511a88c9d76a01" ||
-		UpgradeDigest() != "1cd0d2368957dd9026ae77f5365bdeda18b659aa76048c021c351f98cf497a9b" ||
-		MiningDigest() != "8ed97aaea4ebd44ebe42bd8f6caf28940e1f498fc0c644f70099861955178065" {
+		UpgradeDigest() != "52551fab46fa5d8236bca5353521f50e125e2701b2e9a8537ceb4e737fd176aa" ||
+		MiningDigest() != "94927a5b77b53b00b8945c6855eac96e66fdd98a3b997b5c9c01be9d8b83670d" {
 		t.Fatal("a node recipe changed: review RecipeCompatible, UpgradeRecipeCompatible and MiningRecipeCompatible", RecipeDigest(), UpgradeDigest(), MiningDigest())
 	}
 	for _, digest := range []string{RecipeDigest(), "5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b", "dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4", "ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2"} {
@@ -163,6 +163,10 @@ func TestPrecedingRecipesAreAdmittedUnderExactlyTheseRecipes(t *testing.T) {
 	if RecipeCompatible(unknown) || UpgradeRecipeCompatible(unknown) || MiningRecipeCompatible(unknown) ||
 		UpgradeRecipeCompatible("9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380") || MiningRecipeCompatible("8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c") {
 		t.Fatal("unknown recipe admitted")
+	}
+	// The recipes before the preceding ones are no longer admitted.
+	if UpgradeRecipeCompatible("9f6cbce372d616d10150ecb06f7c255824eeef96e9639d55e3bef31446bdc380") || MiningRecipeCompatible("8222c6edb2544950f97d15fca1d14220bcd31ea2c7dd13d19880b4e320e4281c") {
+		t.Fatal("a recipe before the preceding one admitted")
 	}
 	q := Request{Target: Target{Name: "wallet-1", Role: "wallet"}, Context: Context{MiningNodeName: "wallet-1"},
 		MiningControl: &MiningControl{OperationID: strings.Repeat("a", 64), ContainerID: strings.Repeat("b", 64), RecipeSHA256: "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b"}}

@@ -38,8 +38,9 @@ const (
 // concurrency: no service is touched. The fleet's claim is held meanwhile, so
 // the next plan waits for it, for at most retireWindow.
 //
-// Only a plan made under this recipe retires. One reviewed under the preceding
-// recipe (recipeAccepted) was reviewed as an operation that removes nothing.
+// Only a plan made under this recipe retires. One made under the preceding
+// recipe (recipeAccepted) is completed without it: the next upgrade removes
+// what it left.
 func (r Runner) retire(ctx context.Context, p Plan) {
 	if p.Operation != "upgrade" || p.Recipe != RecipeDigest() {
 		return

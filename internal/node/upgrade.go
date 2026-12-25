@@ -26,20 +26,26 @@ func UpgradeDigest() string {
 // rebinding the plan or relaxing its content hash. Both recipes journal the
 // same steps in the same upgrade.json, and replace a node alike; with every
 // dashmate release before Platform 5.2.0-dev.1 they render and fingerprint it
-// alike too. This one differs by the node recipe's two changes
+// alike too. This one differs in two ways. By the node recipe's two changes
 // (RecipeCompatible): a release that only says when Compose may pull is no
 // change to Core's configuration, and a started genesis may gain the
 // `app_state` that names its own first protocol version. A plan of the
 // preceding binary that takes a devnet onto such a release was refused on
-// every node at staging; under this one it runs. Every other plan runs as it
-// would have. Both recipes are pinned, so the admission ends by itself with
-// the next change to either.
+// every node at staging; under this one it runs. And in one read (observer.py,
+// platform_protocol): the Platform protocol version a validator reports is the
+// latest block header's where Tenderdash reports that (2.1 and later), and no
+// longer the number Tenderdash took at its start, which from Tenderdash 3.0 is
+// what Drive wants to run. A plan of the preceding binary is checked against
+// the version in force, as it was meant to be; on a Tenderdash before 2.1
+// both recipes read the same field. Every other plan runs as it would have.
+// Both recipes are pinned, so the admission ends by itself with the next
+// change to either.
 func UpgradeRecipeCompatible(digest string) bool {
 	if digest == UpgradeDigest() {
 		return true
 	}
 	return digest == "bcbaecaeaa1d1e0f75c4b0c36a734ae82e35e8cdc1ea465ec293dbf33debafc8" &&
-		UpgradeDigest() == "1cd0d2368957dd9026ae77f5365bdeda18b659aa76048c021c351f98cf497a9b"
+		UpgradeDigest() == "52551fab46fa5d8236bca5353521f50e125e2701b2e9a8537ceb4e737fd176aa"
 }
 
 type ImageChange struct {

@@ -22,13 +22,15 @@ func MiningDigest() string {
 // MiningRecipeCompatible permits the control recipe of the preceding binary:
 // a rollout that journaled a pause under it can only be resumed, and its
 // miner restored, by a plan that still validates. The lease file, its
-// ownership checks and the host's own watchdog are unchanged. This recipe
-// differs by the node recipe's changes (RecipeCompatible) and by nothing of
-// its own. Pinned like the other two.
+// ownership checks, the host's own watchdog and every mining action are
+// unchanged. This recipe differs by the node recipe's changes
+// (RecipeCompatible) and by the observer it is bound with, which reads the
+// Platform protocol version in force (UpgradeRecipeCompatible); no mining
+// action reads it. Pinned like the other two.
 func MiningRecipeCompatible(digest string) bool {
 	return digest == MiningDigest() ||
 		(digest == "ffab6e60b2c1ac34234e9076fc93e7234604635d4ba43cab3c95eadb09a0955b" &&
-			MiningDigest() == "8ed97aaea4ebd44ebe42bd8f6caf28940e1f498fc0c644f70099861955178065")
+			MiningDigest() == "94927a5b77b53b00b8945c6855eac96e66fdd98a3b997b5c9c01be9d8b83670d")
 }
 
 type MiningControl struct {

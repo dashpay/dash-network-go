@@ -351,19 +351,23 @@ func Build(s Snapshot, operation, scope, previous string, images Images, now tim
 // plans reviewed before the engine was switched can still be run, and an
 // operation interrupted before the switch resumes under the plan it journaled.
 //
-// For such a plan the two recipes do the same thing: the code of every action
-// the preceding recipe has is unchanged in this one, so observe, enroll,
-// stage, apply and the mining calls send Docker the same requests and write
-// the same records. This recipe adds one action, "retire", which
-// removes the images earlier upgrades left on a host. A plan of the preceding
-// recipe was reviewed as an operation that removes nothing, and it stays one:
-// the runner retires only behind a plan made under this recipe (retire.go).
+// For such a plan the two recipes do the same thing: enroll, stage, apply,
+// retire and the mining calls are unchanged, so they send Docker the same
+// requests and write the same records. This recipe differs in one read of
+// observe (worker.py, platform_protocol): the Platform protocol version a
+// validator reports is the latest block header's where Tenderdash reports that
+// (2.1 and later), and no longer the number Tenderdash took at its start,
+// which from Tenderdash 3.0 is what Drive wants to run, not what the chain
+// runs. On a Tenderdash before 2.1 both recipes read the same field. A plan
+// of the preceding recipe is carried through without the clean-up at its end:
+// the runner retires only behind a plan made under this recipe (retire.go),
+// and the next upgrade removes what that one left.
 //
 // Both digests are pinned, so the allowance ends with this recipe.
 func recipeAccepted(digest string) bool {
 	return digest == RecipeDigest() ||
-		(digest == "9f4fe55976eb49a4bea5ab49968625c1547304c189a8d01522961bfa228e7a9d" &&
-			RecipeDigest() == "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7")
+		(digest == "e7fa379ca2b56242c13cde12c61b65b70c76021c578784207f94b857c7b45cc7" &&
+			RecipeDigest() == "6fa54cfb0f4e9c433d410ec4904dd839854310d362113a5dbdc62dbcb7dfc0b8")
 }
 
 var errMigrationRetired = errors.New("this plan carries the legacy-testnet-v5 migration, which is retired: no engine can run or resume it; make a plan without it")
