@@ -131,6 +131,24 @@ def up(c, service):
     return c[0] == 'compose' and 'up' in c and service in c
 
 
+def fingerprints_of_5a1cbdb8(self, base, services, selection, config):
+    """Worker.fingerprints as recipe 5a1cbdb8 had it: `pull_policy` counts."""
+    out = {}
+    for name in selection:
+        value = copy.deepcopy(services[name])
+        (value.get("labels") or {}).pop(worker.FINGERPRINT, None)
+        files = {str(m): self.content(base / m, config) for m in self.mounts(value)}
+        entry = [value, files]
+        if name == "core_tor":
+            entry.append(out.get("core"))
+        out[name] = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+    return out
+
+
+def fingerprint_labels(u):
+    return {k: v['Config']['Labels'][worker.FINGERPRINT] for k, v in u.containers.items() if worker.FINGERPRINT in v['Config']['Labels']}
+
+
 class PlatformUpgradeTests(unittest.TestCase):
     def test_stage_renders_the_target_release_and_changes_nothing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,6 +271,51 @@ class PlatformUpgradeTests(unittest.TestCase):
             u.q['action'] = 'upgrade-apply'
             with self.assertRaisesRegex(worker.Failure, 'upgrade-core-configuration-changed'):
                 u.execute()
+
+    def test_a_devnet_created_on_platform_5_2_by_an_earlier_recipe_keeps_its_core(self):
+        # devnet-mezcal: every service says `pull_policy: never` and its recorded fingerprints count it.
+        with mock.patch.object(fakehost.FakeHost, 'pull_policy', 'never'):
+            for role in ['validator', 'wallet']:
+                with tempfile.TemporaryDirectory() as tmp:
+                    with mock.patch.object(worker.Worker, 'fingerprints', fingerprints_of_5a1cbdb8):
+                        u = deployed(tmp, role)
+                    core = [u.container_name('core'), u.container_name('core_tor')]
+                    ids, recorded = u.ids(), fingerprint_labels(u)
+                    r = u.render()
+                    for name in ['core', 'core_tor']:
+                        self.assertNotEqual(recorded[u.container_name(name)], r.fingerprints[name], 'the two forms differ')
+                    u.discard(r)
+
+                    def rollout(**new):
+                        change(u, **new)
+                        if role == 'wallet':
+                            for side in ['from', 'to']:
+                                u.q['upgrade'][side] = {k: u.q['upgrade'][side][k] for k in ['core', 'helper']}
+                        u.q['action'] = 'upgrade-stage'
+
+                    rollout(helper=pin('helper-2'), **({'drive': pin('drive-2')} if role == 'validator' else {}))
+                    self.assertEqual(u.execute()['render']['deferred'], [], 'Core is not reported as changed')
+                    self.assertEqual(u.ids(), ids, 'staging changes nothing')
+                    if role == 'validator':
+                        u.q['action'] = 'upgrade-apply'
+                        u.execute()
+                        self.assertEqual(u.read('upgrade.json')['phase'], 'applied')
+                        for name in core:
+                            self.assertEqual((u.ids()[name], fingerprint_labels(u)[name]), (ids[name], recorded[name]), 'Core keeps its container')
+                        # Platform carries the new form now; a later start and rollout take both.
+                        after = u.ids()
+                        worker.Worker.platform_start(u)
+                        self.assertEqual(u.ids(), after)
+                        previous = u.q['upgrade']['id']
+                        rollout(dapi=pin('dapi-2'))
+                        u.q['upgrade'].update(id='e' * 64, previousId=previous)
+                        result = u.execute()
+                        self.assertEqual((result['render']['deferred'], result['render']['changes']), ([], ['rs_dapi']))
+                    # What Core runs with is still held: a release that changes dash.conf is reported.
+                    rollout(helper=pin('helper-3'))
+                    u.q['upgrade'].update(id='d' * 64, previousId='f' * 64 if role == 'validator' else '')
+                    u.core_template = 'newoption=1\n'
+                    self.assertEqual(u.execute()['render']['deferred'], ['core', 'core_tor'])
 
     def test_a_genesis_that_gains_its_first_protocol_version_is_the_same_genesis(self):
         # Platform 5.2.0-dev.1: dashmate adds app_state to a devnet genesis that has none.

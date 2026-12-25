@@ -351,8 +351,7 @@ class UpgradeWorker(Worker):
 
     def deferred(self, r):
         """Core services whose configuration the render would change."""
-        return [s for s in r.selection if s in CORE_SERVICES
-                and self.label(self.inspect_container(s) or {"Config": {}}) != r.fingerprints[s]]
+        return [s for s in r.selection if s in CORE_SERVICES and not self.holds(r, s)]
 
     def stage_helper(self):
         """Stages another node's move to the rollout's dashmate helper: render
