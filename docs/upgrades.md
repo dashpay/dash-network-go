@@ -15,6 +15,15 @@ The current profiles are:
   release first; nothing restarts), so later deploys render the whole fleet
   alike. The rollout never touches Core: a release whose dashmate would change
   Core's configuration on any node is refused at staging, before any change.
+  When Compose may pull a service's image (`pull_policy`, which Platform
+  5.2.0-dev.1 sets to `never` on every service) is no part of that: every
+  service is started with `--pull never` whatever the release says.
+  A started chain's genesis is never replaced, with one exception that is the
+  same genesis: from Platform 5.2.0-dev.1 on, dashmate writes a devnet's first
+  protocol version into a genesis that has no `app_state` yet (Tenderdash 3 no
+  longer hands Drive the genesis `app_version`). A validator's genesis may gain
+  exactly that field, with the version its `app_version` names, and from then
+  on the node is held to the file that has it.
 - `tenderdash`: replace Tenderdash only; Drive, DAPI, gateway and Core stay intact.
 - `core`: replace the Core image on **every node**, one at a time: validators,
   then fullnodes and other nodes, then the mining node. On a validator, Tenderdash,

@@ -417,6 +417,7 @@ func TestChangedHostAndPlanRefused(t *testing.T) {
 	}
 	// The recipes existing networks were deployed with stay operable.
 	for _, digest := range []string{
+		"5a1cbdb8e33f2b0e246b520b778ea141d15557ec0eecdc2d2c845f552d31160b",
 		"dc1a2db706bf16f1889af77016c3f8169056f60a3481bef4a0eeae2223351ce4",
 		"ec93dc9fb2e5a105eed96de54aedf2336488839501a2545fba3090c6ad1190e2",
 	} {

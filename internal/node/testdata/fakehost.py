@@ -7,6 +7,7 @@ worker's override (labels, sidecar images, container names, binds) and, like
 Compose, recreates a container exactly when its definition changes. Real
 rendering and Compose are covered by the helper contract in CI."""
 
+import base64
 import copy
 import hashlib
 import hmac
@@ -38,6 +39,13 @@ class FakeHost:
     version = "4.2.0-beta.3"
     # Extra gateway configuration a later release would render.
     gateway_template = ""
+    # What Platform 5.2.0-dev.1 brought. Its compose files say on every service
+    # when Compose may pull ("never"). And its dashmate writes a devnet's first
+    # protocol version into a genesis that has no app_state, taken from the
+    # genesis app_version; an integer here stands for a release that would
+    # write another version than that.
+    pull_policy = None
+    app_state = False
 
     def setup_host(self):
         self.containers = {}
@@ -78,7 +86,13 @@ class FakeHost:
         write(root / "core/tor/torrc", "SocksPort 127.0.0.1:9050\nHashedControlPassword %s\n"
               % tor_hash(d["core"]["tor"]["control"]["password"]))
         td = d["platform"]["drive"]["tenderdash"]
-        write(root / "platform/drive/tenderdash/genesis.json", json.dumps(td["genesis"], sort_keys=True))
+        genesis = dict(td["genesis"])
+        if self.app_state and "app_state" not in genesis:
+            version = self.app_state if self.app_state is not True else int(genesis["consensus_params"]["version"]["app_version"])
+            state = json.dumps(dict(version=1, initial_protocol_version=version), separators=(",", ":"))
+            genesis["app_state"] = base64.b64encode(state.encode()).decode()
+        # As dashmate's template does: JSON.stringify(genesis, null, 2) and a line end.
+        write(root / "platform/drive/tenderdash/genesis.json", json.dumps(genesis, indent=2) + "\n")
         write(root / "platform/drive/tenderdash/node_key.json", json.dumps(
             dict(id=td["node"]["id"], priv_key=dict(type="tendermint/PrivKeyEd25519", value=td["node"]["key"]))))
         peers = ",".join("%s@%s:%d" % (p["id"], p["host"], p["port"]) for p in td["p2p"]["persistentPeers"])
@@ -121,6 +135,7 @@ class FakeHost:
         def service(name, image, binds, profile, **extra):
             if profile is None or profile in profiles:
                 services[name] = dict(
+                    **({"pull_policy": self.pull_policy} if self.pull_policy else {}),
                     image=image,
                     labels={"org.dashmate.service.title": name},
                     volumes=[dict(type="bind", source=home + "/" + self.config_name + "/" + b, target="/etc/" + b, read_only=True) for b in binds],
@@ -210,6 +225,8 @@ class FakeHost:
     def converge(self, name, definition):
         container = definition.get("container_name") or name
         current = self.containers.get(container)
+        # Compose's own configuration hash leaves the pull policy out.
+        definition = {k: v for k, v in definition.items() if k != "pull_policy"}
         if current is None or current["definition"] != definition:
             self.sequence += 1
             self.containers[container] = dict(
